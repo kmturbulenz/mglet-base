@@ -2,16 +2,23 @@ FC = gfortran
 FFLAGS = -std=f2018 -Wall -Wextra -Werror -O0 -g -fcheck=all
 
 TARGET = reproducer.exe
+OBJECTS = allocatable_data_mod.o reproducer.o
 
 .PHONY: all check clean
 
 all: $(TARGET)
 
-$(TARGET): reproducer.f90 Makefile
-	$(FC) $(FFLAGS) -o $@ reproducer.f90
+$(TARGET): $(OBJECTS) Makefile
+	$(FC) $(FFLAGS) -o $@ $(OBJECTS)
+
+allocatable_data_mod.o: allocatable_data_mod.f90 Makefile
+	$(FC) $(FFLAGS) -c allocatable_data_mod.f90
+
+reproducer.o: reproducer.f90 allocatable_data_mod.o Makefile
+	$(FC) $(FFLAGS) -c reproducer.f90
 
 check: $(TARGET)
 	./$(TARGET)
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(OBJECTS) *.mod
