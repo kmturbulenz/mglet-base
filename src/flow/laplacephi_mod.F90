@@ -5,8 +5,14 @@ MODULE laplacephi_mod
     IMPLICIT NONE(type, external)
     PRIVATE
 
-    PUBLIC :: laplacephi, laplacephi_level
+    TYPE(field_t) :: me_active
+    TYPE(intfield_t) :: me_idx, me_k, me_j, me_i, &
+        nbr_kp, nbr_km, nbr_jp, nbr_jm, nbr_ip, nbr_im
+
+    PUBLIC :: laplacephi, laplacephi_level, laplacephi_init, laplacephi_finish
+
 CONTAINS
+
     SUBROUTINE laplacephi(res_f, phi_f)
         ! Subroutine arguments
         TYPE(field_t), INTENT(inout) :: res_f
@@ -26,11 +32,156 @@ CONTAINS
 
         CALL profile_range_push("laplacephi")
 
-        CALL laplacephi_impl(res_f%arr, phi_f%arr, gsaw%arr, gsae%arr, &
-            gsas%arr, gsan%arr, gsab%arr, gsat%arr, gsap%arr, bp_f%arr)
+        ! This is the MGLET-way of iterating
+        ! CALL laplacephi_impl(res_f%arr, phi_f%arr, gsaw%arr, gsae%arr, &
+        !     gsas%arr, gsan%arr, gsab%arr, gsat%arr, gsap%arr, bp_f%arr)
+
+        ! This is a new idea
+        CALL laplacephi_glob(res_f%arr, phi_f%arr, gsaw%arr, gsae%arr, &
+            gsas%arr, gsan%arr, gsab%arr, gsat%arr, gsap%arr, bp_f%arr, &
+            me_active%arr, me_k%arr, me_j%arr, me_i%arr, &
+            nbr_kp%arr, nbr_km%arr, nbr_jp%arr, nbr_jm%arr, nbr_ip%arr, &
+            nbr_im%arr)
 
         CALL profile_range_pop()
+
     END SUBROUTINE laplacephi
+
+
+    SUBROUTINE laplacephi_init()
+        ! Initialization code for laplacephi module
+
+        INTEGER(intk) :: idx, idx_kp, idx_km, idx_jp, idx_jm, idx_ip, idx_im
+        INTEGER(intk) :: i, j, k, ii, jj, kk, igrid, ip3, ipx, ipy, ipz, ig
+        INTEGER(intk) :: count
+        REAL(realk) :: val
+
+        CALL me_active%init("me_active")
+        CALL me_idx%init("me_idx")
+        CALL me_k%init("me_k")
+        CALL me_j%init("me_j")
+        CALL me_i%init("me_i")
+        CALL nbr_kp%init("nbr_kp")
+        CALL nbr_km%init("nbr_km")
+        CALL nbr_jp%init("nbr_jp")
+        CALL nbr_jm%init("nbr_jm")
+        CALL nbr_ip%init("nbr_ip")
+        CALL nbr_im%init("nbr_im")
+
+        me_active%arr = 0.0_realk
+        me_idx%arr = 1
+        me_k%arr = 1
+        me_j%arr = 1
+        me_i%arr = 1
+        nbr_kp%arr = 1
+        nbr_km%arr = 1
+        nbr_jp%arr = 1
+        nbr_jm%arr = 1
+        nbr_ip%arr = 1
+        nbr_im%arr = 1
+
+        count = 0
+        DO ig = 1, nmygrids
+
+            igrid = mygrids(ig)
+            CALL get_mgdims(kk, jj, ii, igrid)
+            CALL get_ip3(ip3, igrid)
+            CALL get_ip1x(ipx, igrid)
+            CALL get_ip1y(ipy, igrid)
+            CALL get_ip1z(ipz, igrid)
+
+            DO i = 1, ii
+                DO j = 1, jj
+                    DO k = 1, kk
+
+                        count = count + 1
+                        idx = ip3 + (k-1) + (j-1)*kk + (i-1)*kk*jj
+                        IF (count /= idx) THEN
+                            PRINT *, "Count and idx mismatch: ", count, idx
+                            CALL errr(__FILE__, __LINE__)
+                        END IF
+
+                        idx_kp = idx + 1
+                        idx_km = idx - 1
+                        idx_jp = idx + kk
+                        idx_jm = idx - kk
+                        idx_ip = idx + kk*jj
+                        idx_im = idx - kk*jj
+
+                        IF (i > 2 .AND. i < ii-1 .AND. &
+                            j > 2 .AND. j < jj-1 .AND. &
+                            k > 2 .AND. k < kk-1) THEN
+                            me_active%arr(idx) = 1.0_realk
+                            me_idx%arr(idx) = INT(idx, ifk)
+                            me_k%arr(idx) = INT(ipz + (k-1), ifk)
+                            me_j%arr(idx) = INT(ipy + (j-1), ifk)
+                            me_i%arr(idx) = INT(ipx + (i-1), ifk)
+                            nbr_kp%arr(idx) = INT(idx_kp, ifk)
+                            nbr_km%arr(idx) = INT(idx_km, ifk)
+                            nbr_jp%arr(idx) = INT(idx_jp, ifk)
+                            nbr_jm%arr(idx) = INT(idx_jm, ifk)
+                            nbr_ip%arr(idx) = INT(idx_ip, ifk)
+                            nbr_im%arr(idx) = INT(idx_im, ifk)
+                        END IF
+
+                    END DO
+                END DO
+            END DO
+        END DO
+
+    END SUBROUTINE laplacephi_init
+
+    SUBROUTINE laplacephi_finish()
+
+        ! Finalization code for laplacephi module
+        CALL me_active%finish()
+        CALL me_idx%finish()
+        CALL me_k%finish()
+        CALL me_j%finish()
+        CALL me_i%finish()
+        CALL nbr_kp%finish()
+        CALL nbr_km%finish()
+        CALL nbr_jp%finish()
+        CALL nbr_jm%finish()
+        CALL nbr_ip%finish()
+        CALL nbr_im%finish()
+
+    END SUBROUTINE laplacephi_finish
+
+
+    SUBROUTINE laplacephi_glob(res, phi, aw, ae, as, an, ab, at, ap, bp, &
+        me_active, me_k, me_j, me_i, &
+        nbr_kp, nbr_km, nbr_jp, nbr_jm, nbr_ip, nbr_im)
+
+        ! Subroutine arguments
+        REAL(realk), INTENT(inout) :: res(*)
+        REAL(realk), INTENT(in) :: phi(*)
+        REAL(realk), INTENT(in) :: aw(*), ae(*), as(*), an(*), ab(*), at(*)
+        REAL(realk), INTENT(in) :: ap(*), bp(*), me_active(*)
+        INTEGER(ifk), INTENT(in) :: me_k(*), me_j(*), me_i(*), &
+            nbr_kp(*), nbr_km(*), nbr_jp(*), nbr_jm(*), nbr_ip(*), nbr_im(*)
+
+        ! Local variables
+        INTEGER(intk) :: iter
+        REAL(realk) :: val
+
+        DO iter = 1, idim3d
+
+            val = - ap(iter)*phi(iter) &
+                - aw(me_i(iter))*phi(nbr_im(iter))*bp(nbr_im(iter))*bp(iter) &
+                - ae(me_i(iter))*phi(nbr_ip(iter))*bp(iter)*bp(nbr_ip(iter)) &
+                - as(me_j(iter))*phi(nbr_jm(iter))*bp(nbr_jm(iter))*bp(iter) &
+                - an(me_j(iter))*phi(nbr_jp(iter))*bp(iter)*bp(nbr_jp(iter)) &
+                - ab(me_k(iter))*phi(nbr_km(iter))*bp(nbr_km(iter))*bp(iter) &
+                - at(me_k(iter))*phi(nbr_kp(iter))*bp(iter)*bp(nbr_kp(iter))
+
+            res(iter) = &
+                (1.0 - me_active(iter)) * res(iter) + &
+                (0.0 + me_active(iter)) * val
+
+        END DO
+
+    END SUBROUTINE laplacephi_glob
 
 
     SUBROUTINE laplacephi_impl(res, phi, aw, ae, as, an, ab, at, ap, bp)
