@@ -129,6 +129,18 @@ CONTAINS
             END DO
         END DO
 
+        CALL me_active%copy_arr_to_device()
+        CALL me_idx%copy_arr_to_device()
+        CALL me_k%copy_arr_to_device()
+        CALL me_j%copy_arr_to_device()
+        CALL me_i%copy_arr_to_device()
+        CALL nbr_kp%copy_arr_to_device()
+        CALL nbr_km%copy_arr_to_device()
+        CALL nbr_jp%copy_arr_to_device()
+        CALL nbr_jm%copy_arr_to_device()
+        CALL nbr_ip%copy_arr_to_device()
+        CALL nbr_im%copy_arr_to_device()
+
     END SUBROUTINE laplacephi_init
 
     SUBROUTINE laplacephi_finish()
@@ -165,6 +177,7 @@ CONTAINS
         INTEGER(intk) :: iter
         REAL(realk) :: val
 
+        !$omp target teams distribute parallel do private(iter, val)
         DO iter = 1, idim3d
 
             val = - ap(iter)*phi(iter) &
@@ -180,6 +193,7 @@ CONTAINS
                 (0.0 + me_active(iter)) * val
 
         END DO
+        !$omp end target teams distribute parallel do
 
     END SUBROUTINE laplacephi_glob
 
