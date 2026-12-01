@@ -6,104 +6,76 @@ MODULE allocatable_data_mod
 
     ! Type declarations (replication of MGLET-NG)
     TYPE :: stencil_data_t
-        INTEGER(int32), ALLOCATABLE :: values(:)
+        INTEGER(int32), ALLOCATABLE :: int_values(:)
         REAL(real32), ALLOCATABLE :: real_values(:)
     END TYPE stencil_data_t
 
     TYPE, EXTENDS(stencil_data_t) :: stencil_t
-        INTEGER :: n_values = 0
+        INTEGER :: n_stencil = 0
     END TYPE stencil_t
 
     TYPE :: collection_t
         TYPE(stencil_t), ALLOCATABLE :: stencils(:)
     END TYPE collection_t
 
-
-    ! Module-level variables (public)
-    TYPE(collection_t), PUBLIC :: temporary, result
-
     ! Public subroutines
-    PUBLIC :: initialize, finish
+    PUBLIC :: initialize, collection_t
 
 CONTAINS
 
-    SUBROUTINE initialize(n_objects, max_array_size)
-        INTEGER, INTENT(in) :: n_objects, max_array_size
-        INTEGER :: i, j, allocation_status
-        INTEGER(int32) :: i32, j32
+    SUBROUTINE initialize(mastersmall, n_grids, kk, jj, ii)
 
-        ! Allocation and initialization of temporary objects
-        ALLOCATE(temporary%stencils(n_objects), STAT=allocation_status)
-        IF (allocation_status /= 0) ERROR STOP "Temporary object allocation failed"
+        INTEGER, INTENT(in) :: n_grids, kk, jj, ii
+        TYPE(collection_t), ALLOCATABLE, INTENT(inout) :: mastersmall(:)
 
-        DO i = 1, n_objects
-            ! Number of entries and allocation
-            temporary%stencils(i)%n_values = 1 + MOD(i - 1, max_array_size)
-            ALLOCATE(temporary%stencils(i)%values(max_array_size), &
-                temporary%stencils(i)%real_values(max_array_size), &
-                STAT=allocation_status)
-            IF (allocation_status /= 0) ERROR STOP "Temporary values allocation failed"
+        INTEGER :: i, j, t, n, m, ic, jc, kc, idx(7)
 
-            ! Initialize arrays with default values
-            temporary%stencils(i)%values = -1_int32
-            temporary%stencils(i)%real_values = -1.0_real32
+        DO i = 1, n_grids
 
-            ! Filling arrays with computed values
-            DO j = 1, temporary%stencils(i)%n_values
-                i32 = INT(i, int32)
-                j32 = INT(j, int32)
-                temporary%stencils(i)%values(j) = i32 + j32
-                temporary%stencils(i)%real_values(j) = &
-                    REAL(i, real32) + 0.5_real32 * REAL(j, real32)
+            ! Number of stencils for one grid
+            n = 20 + MOD(i-1, 20)
+            ALLOCATE(mastersmall(i)%stencils(n))
+
+            mastersmall(i)%stencils%n_stencil = 0
+
+            DO j = 1, n
+
+                ! Number of points in the stencil
+                m = 2 + MOD(j-1, 3)
+                mastersmall(i)%stencils(j)%n_stencil = m
+                ALLOCATE(mastersmall(i)%stencils(j)%int_values(m), &
+                         mastersmall(i)%stencils(j)%real_values(m))
+
+                ! Initialize arrays with default values
+                mastersmall(i)%stencils(j)%int_values = -1_int32
+                mastersmall(i)%stencils(j)%real_values = 0.0_real32
+
+                DO ic = 3, ii-2, 3
+                    DO jc = 3, jj-2, 3
+                        DO kc = 3, kk-2, 3
+
+                            idx(1) = (kc-1) + (jc-1)*(kk) + (ic-1)*(jj)*(kk)
+                            idx(2) = (kc-1+1) + (jc-1)*(kk) + (ic-1)*(jj)*(kk)
+                            idx(3) = (kc-1-1) + (jc-1)*(kk) + (ic-1)*(jj)*(kk)
+                            idx(4) = (kc-1) + (jc-1+1)*(kk) + (ic-1)*(jj)*(kk)
+                            idx(5) = (kc-1) + (jc-1-1)*(kk) + (ic-1)*(jj)*(kk)
+                            idx(6) = (kc-1) + (jc-1)*(kk) + (ic-1+1)*(jj)*(kk)
+                            idx(7) = (kc-1) + (jc-1)*(kk) + (ic-1-1)*(jj)*(kk)
+
+                            DO t = 1, m
+                                mastersmall(i)%stencils(j)%int_values(t) = &
+                                    idx(t)
+                                mastersmall(i)%stencils(j)%real_values(t) = &
+                                    1.0_real32 / REAL(t, real32)
+                            END DO
+                        END DO
+                    END DO
+                END DO
+
             END DO
         END DO
 
-        ! Allocate and populate result
-        ALLOCATE(result%stencils(n_objects), STAT=allocation_status)
-        IF (allocation_status /= 0) ERROR STOP "Result object allocation failed"
-
-        DO i = 1, n_objects
-            result%stencils(i)%n_values = temporary%stencils(i)%n_values
-            ALLOCATE(result%stencils(i)%values(result%stencils(i)%n_values), &
-                result%stencils(i)%real_values(result%stencils(i)%n_values), &
-                STAT=allocation_status)
-            IF (allocation_status /= 0) ERROR STOP "Result values allocation failed"
-
-            result%stencils(i)%values = &
-                temporary%stencils(i)%values(1:result%stencils(i)%n_values)
-            result%stencils(i)%real_values = &
-                temporary%stencils(i)%real_values(1:result%stencils(i)%n_values)
-        END DO
-
-        ! Deallocate temporary (it's no longer needed)
-        DEALLOCATE(temporary%stencils)
-
     END SUBROUTINE initialize
-
-
-    SUBROUTINE finish(n_objects)
-        INTEGER, INTENT(in) :: n_objects
-        INTEGER :: i, allocation_status
-
-        ! Deallocate inner arrays of result
-        DO i = 1, n_objects
-            IF (ALLOCATED(result%stencils(i)%values)) THEN
-                DEALLOCATE(result%stencils(i)%values, STAT=allocation_status)
-                IF (allocation_status /= 0) ERROR STOP "Failed to deallocate result values"
-            END IF
-            IF (ALLOCATED(result%stencils(i)%real_values)) THEN
-                DEALLOCATE(result%stencils(i)%real_values, STAT=allocation_status)
-                IF (allocation_status /= 0) ERROR STOP "Failed to deallocate result real_values"
-            END IF
-        END DO
-
-        ! Deallocate outer result array
-        IF (ALLOCATED(result%stencils)) THEN
-            DEALLOCATE(result%stencils, STAT=allocation_status)
-            IF (allocation_status /= 0) ERROR STOP "Failed to deallocate result stencils"
-        END IF
-
-    END SUBROUTINE finish
 
 END MODULE allocatable_data_mod
 
