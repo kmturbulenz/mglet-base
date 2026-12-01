@@ -284,9 +284,9 @@ CONTAINS
 
             BLOCK
 
-            REAL(realk) :: bp_local(kk, jj, ii)
+            REAL(realk) :: bp_local(kk*jj*ii)
 
-            bp_local(1:kk, 1:jj, 1:ii) = bp(ip3:ip3+ii*jj*kk-1)
+            bp_local(1:kk*jj*ii) = bp(ip3:ip3+ii*jj*kk-1)
 
             !$omp parallel
             CALL laplacephi_grid(kk, jj, ii, res(ip3), phi(ip3), &
