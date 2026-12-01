@@ -11,7 +11,7 @@ PROGRAM allocatable_array_reproducer
     INTEGER, PARAMETER :: ii = 32
     INTEGER, PARAMETER :: jj = 32
     INTEGER, PARAMETER :: kk = 32
-    REAL(real32), ALLOCATABLE :: array(:, :, :, :)
+    REAL(real32), ALLOCATABLE :: array(:, :, :, :), ref(:, :, :, :)
     INTEGER :: ig
 
     ! Local variables
@@ -20,6 +20,8 @@ PROGRAM allocatable_array_reproducer
     ! Allocate the 4D array for storing real values
     ALLOCATE(array(kk, jj, ii, n_grids))
     array = 1.0_real32
+    ALLOCATE(ref(kk, jj, ii, n_grids))
+    ref = array
 
     ALLOCATE(mastersmall(n_grids))
     CALL initialize(mastersmall, n_grids, kk, jj, ii)
@@ -37,10 +39,17 @@ PROGRAM allocatable_array_reproducer
 
     !$omp end target data
 
+    DO ig = 1, n_grids
+        CALL set_stencils(ref(:, :, :, ig), mastersmall(ig))
+    END DO
+
     WRITE(*, *) MINVAL(array), MAXVAL(array)
+    WRITE(*, *) MINVAL(ref), MAXVAL(ref)
+    WRITE(*, *) "Difference:", MAXVAL(ABS(array - ref))
 
     DEALLOCATE(array)
     DEALLOCATE(mastersmall)
+    DEALLOCATE(ref)
 
 CONTAINS
 

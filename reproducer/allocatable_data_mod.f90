@@ -23,7 +23,7 @@ MODULE allocatable_data_mod
 
 CONTAINS
 
-SUBROUTINE initialize(mastersmall, n_grids, kk, jj, ii)
+    SUBROUTINE initialize(mastersmall, n_grids, kk, jj, ii)
 
         INTEGER, INTENT(in) :: n_grids, kk, jj, ii
         TYPE(collection_t), ALLOCATABLE, INTENT(inout) :: mastersmall(:)
@@ -66,8 +66,10 @@ SUBROUTINE initialize(mastersmall, n_grids, kk, jj, ii)
                             idx(7) = (kc-1) + (jc-1)*(kk) + (ic-1-1)*(jj)*(kk)
 
                             DO t = 1, m
-                                mastersmall(i)%stencils(j)%int_values(t) = idx(t)
-                                mastersmall(i)%stencils(j)%real_values(t) = 0.1_real32
+                                mastersmall(i)%stencils(j)%int_values(t) = &
+                                    idx(t)
+                                mastersmall(i)%stencils(j)%real_values(t) = &
+                                    0.1_real32 * REAL(t, real32)
                             END DO
 
                         END IF
