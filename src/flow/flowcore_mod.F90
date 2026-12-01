@@ -1,5 +1,6 @@
 MODULE flowcore_mod
     USE core_mod
+    USE laplacephi_mod
 
     IMPLICIT NONE(type, external)
     PRIVATE
@@ -141,11 +142,13 @@ CONTAINS
         CALL set_field("DU", istag=1)
         CALL set_field("DV", jstag=1)
         CALL set_field("DW", kstag=1)
+
+        CALL laplacephi_init()
     END SUBROUTINE init_flowcore
 
 
     SUBROUTINE finish_flowcore
-        CONTINUE
+        CALL laplacephi_finish()
     END SUBROUTINE finish_flowcore
 
 END MODULE flowcore_mod
