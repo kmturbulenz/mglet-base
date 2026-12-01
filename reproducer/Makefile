@@ -1,5 +1,8 @@
-FC = gfortran
-FFLAGS = -std=f2018 -Wall -Wextra -Werror -O0 -g -fcheck=all
+# FC = gfortran
+# FFLAGS = -std=f2018 -Wall -Wextra -Werror -O0 -g -fcheck=all
+
+FC = amdflang
+FFLAGS = -fopenmp-version=52" --offload-arch=gfx942
 
 TARGET = reproducer.exe
 OBJECTS = allocatable_data_mod.o reproducer.o
