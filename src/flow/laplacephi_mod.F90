@@ -267,12 +267,13 @@ CONTAINS
         REAL(realk), INTENT(in) :: ap(*), bp(*)
 
         ! Local variables
-        INTEGER(intk) :: i, igrid
-        INTEGER(intk) :: kk, jj, ii, ip3, ipx, ipy, ipz
+        INTEGER(intk) :: i
+        INTEGER(intk) :: igrid, kk, jj, ii, ip3, ipx, ipy, ipz
 
         !$omp target teams distribute private(i, igrid, kk, jj, ii, ip3, ipx, &
         !$omp& ipy, ipz)
         DO i = 1, nmygridslvl(ilevel)
+
             igrid = mygridslvl(i, ilevel)
             CALL get_mgdims(kk, jj, ii, igrid)
 
@@ -281,11 +282,20 @@ CONTAINS
             CALL get_ip1y(ipy, igrid)
             CALL get_ip1z(ipz, igrid)
 
+            BLOCK
+
+            REAL(realk) :: bp_local(kk, jj, ii)
+
+            bp_local(:, :, :) = bp(ip3:ip3+ii*jj*kk-1)
+
             !$omp parallel
             CALL laplacephi_grid(kk, jj, ii, res(ip3), phi(ip3), &
                 aw(ipx), ae(ipx), an(ipy), as(ipy), at(ipz), ab(ipz), &
                 ap(ip3), bp(ip3))
             !$omp end parallel
+
+            END BLOCK
+
         END DO
         !$omp end target teams distribute
     END SUBROUTINE laplacephi_level_impl
@@ -301,7 +311,7 @@ CONTAINS
         REAL(realk), INTENT(in) :: aw(ii), ae(ii), an(jj), as(jj), &
             at(kk), ab(kk)
         REAL(realk), INTENT(in) :: ap(kk, jj, ii)
-        REAL(realk), INTENT(in), OPTIONAL :: bp(kk, jj, ii)
+        REAL(realk), INTENT(in) :: bp(kk, jj, ii)
 
         ! Local variables
         INTEGER :: k, j, i
@@ -322,5 +332,6 @@ CONTAINS
             END DO
         END DO
         !$omp end do
+
     END SUBROUTINE laplacephi_grid
 END MODULE laplacephi_mod
