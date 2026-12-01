@@ -24,10 +24,18 @@ PROGRAM allocatable_array_reproducer
     ALLOCATE(mastersmall(n_grids))
     CALL initialize(mastersmall, n_grids, kk, jj, ii)
 
+    !$omp target data map(tofrom: array, mastersmall)
+
+    !$omp target teams distribute private(ig)
     DO ig = 1, n_grids
         ! Setting the "stencils" on one grid
+        !$omp parallel
         CALL set_stencils(array(:, :, :, ig), mastersmall(ig))
+        !$omp end parallel
     END DO
+    !$omp end target teams distribute
+
+    !$omp end target data
 
     WRITE(*, *) MINVAL(array), MAXVAL(array)
 
@@ -41,22 +49,33 @@ CONTAINS
         REAL(real32), INTENT(INOUT) :: array(*)
         TYPE(collection_t), INTENT(IN) :: mastersmall
 
-        INTEGER :: i, j, m, idx, idx_peri, iter
-        REAL(real32) :: coeff_peri
+        INTEGER :: i
 
+        ! Loop over all stencils in the mastersmall collection
+
+        !$omp do private(i)
         DO i = 1, SIZE(mastersmall%stencils)
-            DO j = 1, mastersmall%stencils(i)%n_stencil
-                m = mastersmall%stencils(i)%n_stencil
-                idx = mastersmall%stencils(i)%int_values(1)
 
-                DO iter = 2, m
+            BLOCK
+
+            INTEGER :: j, idx_center, idx_peri, iter
+            REAL(real32) :: coeff_peri
+
+            ! Processing one stencil
+            DO j = 1, mastersmall%stencils(i)%n_stencil
+                DO iter = 2, mastersmall%stencils(i)%n_stencil
+                    idx_center = mastersmall%stencils(i)%int_values(1)
                     idx_peri = mastersmall%stencils(i)%int_values(iter)
                     coeff_peri = mastersmall%stencils(i)%real_values(iter)
-                    array(idx) = array(idx) + coeff_peri * array(idx_peri)
+                    array(idx_center) = array(idx_center) + &
+                        coeff_peri * array(idx_center)
                 END DO
-
             END DO
+
+            END BLOCK
+
         END DO
+        !$omp end do
 
     END SUBROUTINE set_stencils
 
