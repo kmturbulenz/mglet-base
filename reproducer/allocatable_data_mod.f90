@@ -23,7 +23,7 @@ MODULE allocatable_data_mod
 
 CONTAINS
 
-    SUBROUTINE initialize(mastersmall, n_grids, kk, jj, ii)
+SUBROUTINE initialize(mastersmall, n_grids, kk, jj, ii)
 
         INTEGER, INTENT(in) :: n_grids, kk, jj, ii
         TYPE(collection_t), ALLOCATABLE, INTENT(inout) :: mastersmall(:)
@@ -35,24 +35,27 @@ CONTAINS
             ! Number of stencils for one grid
             n = 20 + MOD(i-1, 20)
             ALLOCATE(mastersmall(i)%stencils(n))
-
             mastersmall(i)%stencils%n_stencil = 0
 
-            DO j = 1, n
+            ! Creating the stencils
+            j = 0
 
-                ! Number of points in the stencil
-                m = 2 + MOD(j-1, 3)
-                mastersmall(i)%stencils(j)%n_stencil = m
-                ALLOCATE(mastersmall(i)%stencils(j)%int_values(m), &
-                         mastersmall(i)%stencils(j)%real_values(m))
+            DO ic = 3, ii-2, 5
+                DO jc = 3, jj-2, 3
+                    DO kc = 3, kk-2, 4
 
-                ! Initialize arrays with default values
-                mastersmall(i)%stencils(j)%int_values = -1_int32
-                mastersmall(i)%stencils(j)%real_values = 0.0_real32
+                        ! Adding a new stencil
+                        j = j + 1
+                        IF (j <= n) THEN
+                            ! Number for this stencil
+                            m = 2 + MOD(j-1, 3)
+                            mastersmall(i)%stencils(j)%n_stencil = m
+                            ALLOCATE(mastersmall(i)%stencils(j)%int_values(m), &
+                                     mastersmall(i)%stencils(j)%real_values(m))
 
-                DO ic = 3, ii-2, 3
-                    DO jc = 3, jj-2, 3
-                        DO kc = 3, kk-2, 3
+                            ! Initialize arrays with default values
+                            mastersmall(i)%stencils(j)%int_values = 1_int32
+                            mastersmall(i)%stencils(j)%real_values = 0.0_real32
 
                             idx(1) = (kc-1) + (jc-1)*(kk) + (ic-1)*(jj)*(kk)
                             idx(2) = (kc-1+1) + (jc-1)*(kk) + (ic-1)*(jj)*(kk)
@@ -63,16 +66,16 @@ CONTAINS
                             idx(7) = (kc-1) + (jc-1)*(kk) + (ic-1-1)*(jj)*(kk)
 
                             DO t = 1, m
-                                mastersmall(i)%stencils(j)%int_values(t) = &
-                                    idx(t)
-                                mastersmall(i)%stencils(j)%real_values(t) = &
-                                    1.0_real32 / REAL(t, real32)
+                                mastersmall(i)%stencils(j)%int_values(t) = idx(t)
+                                mastersmall(i)%stencils(j)%real_values(t) = 0.1_real32
                             END DO
-                        END DO
+
+                        END IF
+
                     END DO
                 END DO
-
             END DO
+
         END DO
 
     END SUBROUTINE initialize
