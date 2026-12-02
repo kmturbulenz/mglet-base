@@ -70,14 +70,129 @@ unsigned sip_block_size(const sip_launch_config& config) {
     return 512;
 }
 
-template <bool Backward, mgletint CubeSize = 0>
-__global__ void sip_hyperplane_level_kernel(
+// The cache contains only interior cells; neighboring halo values stay in res.
+// The template keeps the large-grid global-memory path free of LDS accesses.
+template <bool Cached>
+__device__ __forceinline__ void sipiter1_grid(
     mgletreal* __restrict__ res,
-    mgletreal* __restrict__ dp,
     const mgletreal* __restrict__ rhs,
-    const mgletreal* __restrict__ ci,
-    const mgletreal* __restrict__ cj,
-    const mgletreal* __restrict__ ck,
+    const mgletreal* __restrict__ lw,
+    const mgletreal* __restrict__ ls,
+    const mgletreal* __restrict__ lb,
+    const mgletreal* __restrict__ lpr,
+    const mgletifk* __restrict__ mip,
+    const mgletifk* __restrict__ idxsip,
+    mgletreal* cached_res,
+    mgletint kk, mgletint jj, mgletint ii, mgletint ip3, mgletint map_ip3)
+{
+    const auto nk = kk - 4, nj = jj - 4, ni = ii - 4;
+    for (mgletint m = 9; m <= ii + jj + kk - 6; ++m) {
+        const auto lm = static_cast<mgletint>(mip[map_ip3 + m - 1]);
+        const auto lp = static_cast<mgletint>(mip[map_ip3 + m]) - lm;
+
+        for (mgletint ip = 1 + threadIdx.x; ip <= lp; ip += blockDim.x) {
+            const auto iacc = lm + ip;
+            const auto sip_idx = ip3 + iacc - 1;
+            const auto local = static_cast<mgletint>(idxsip[map_ip3 + iacc - 1]) - 1;
+            const auto idx = ip3 + local;
+            const auto idx_km = idx - 1;
+            const auto idx_jm = idx - kk;
+            const auto idx_im = idx - kk * jj;
+
+            mgletreal value = (rhs[idx] + res[idx]) * lpr[sip_idx];
+            if constexpr (Cached) {
+                const auto k = local % kk - 2;
+                const auto j = (local / kk) % jj - 2;
+                const auto i = local / (kk * jj) - 2;
+                const auto c = k + nk * (j + nj * i);
+                value -= lb[sip_idx] * (k > 0 ? cached_res[c - 1] : res[idx_km]);
+                value -= ls[sip_idx] * (j > 0 ? cached_res[c - nk] : res[idx_jm]);
+                value -= lw[sip_idx] * (i > 0 ? cached_res[c - nk * nj] : res[idx_im]);
+                cached_res[c] = value;
+            } else {
+                value -= lb[sip_idx] * res[idx_km];
+                value -= ls[sip_idx] * res[idx_jm];
+                value -= lw[sip_idx] * res[idx_im];
+                res[idx] = value;
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (Cached) {
+        for (mgletint c = threadIdx.x; c < ni * nj * nk; c += blockDim.x) {
+            const auto k = 2 + c % nk;
+            const auto j = 2 + (c / nk) % nj;
+            const auto i = 2 + c / (nk * nj);
+            res[ip3 + k + j * kk + i * kk * jj] = cached_res[c];
+        }
+    }
+}
+
+template <bool Cached>
+__device__ __forceinline__ void sipiter2_grid(
+    mgletreal* __restrict__ phi,
+    mgletreal* __restrict__ res,
+    const mgletreal* __restrict__ ue,
+    const mgletreal* __restrict__ un,
+    const mgletreal* __restrict__ ut,
+    const mgletifk* __restrict__ mip,
+    const mgletifk* __restrict__ idxsip,
+    mgletreal* cached_res,
+    mgletint kk, mgletint jj, mgletint ii, mgletint ip3, mgletint map_ip3)
+{
+    const auto nk = kk - 4, nj = jj - 4, ni = ii - 4;
+    for (mgletint m = ii + jj + kk - 6; m >= 9; --m) {
+        const auto lm = static_cast<mgletint>(mip[map_ip3 + m - 1]);
+        const auto lp = static_cast<mgletint>(mip[map_ip3 + m]) - lm;
+
+        for (mgletint ip = 1 + threadIdx.x; ip <= lp; ip += blockDim.x) {
+            const auto iacc = lm + ip;
+            const auto sip_idx = ip3 + iacc - 1;
+            const auto local = static_cast<mgletint>(idxsip[map_ip3 + iacc - 1]) - 1;
+            const auto idx = ip3 + local;
+            const auto idx_kp = idx + 1;
+            const auto idx_jp = idx + kk;
+            const auto idx_ip = idx + kk * jj;
+
+            mgletreal value = res[idx];
+            if constexpr (Cached) {
+                const auto k = local % kk - 2;
+                const auto j = (local / kk) % jj - 2;
+                const auto i = local / (kk * jj) - 2;
+                const auto c = k + nk * (j + nj * i);
+                value -= ut[sip_idx] * (k < nk - 1 ? cached_res[c + 1] : res[idx_kp]);
+                value -= un[sip_idx] * (j < nj - 1 ? cached_res[c + nk] : res[idx_jp]);
+                value -= ue[sip_idx] * (i < ni - 1 ? cached_res[c + nk * nj] : res[idx_ip]);
+                cached_res[c] = value;
+            } else {
+                value -= ut[sip_idx] * res[idx_kp];
+                value -= un[sip_idx] * res[idx_jp];
+                value -= ue[sip_idx] * res[idx_ip];
+                res[idx] = value;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (mgletint c = threadIdx.x; c < ni * nj * nk; c += blockDim.x) {
+        const auto k = 2 + c % nk;
+        const auto j = 2 + (c / nk) % nj;
+        const auto i = 2 + c / (nk * nj);
+        const auto idx = ip3 + k + j * kk + i * kk * jj;
+        const auto value = Cached ? cached_res[c] : res[idx];
+        if constexpr (Cached) res[idx] = value;
+        phi[idx] += value;
+    }
+}
+
+template <mgletint CubeSize>
+__global__ void sipiter1_hyperplane_level_kernel(
+    mgletreal* __restrict__ res,
+    const mgletreal* __restrict__ rhs,
+    const mgletreal* __restrict__ lw,
+    const mgletreal* __restrict__ ls,
+    const mgletreal* __restrict__ lb,
     const mgletreal* __restrict__ lpr,
     const mgletifk* __restrict__ mip,
     const mgletifk* __restrict__ idxsip,
@@ -87,81 +202,58 @@ __global__ void sip_hyperplane_level_kernel(
     const mgletint* __restrict__ ip3d,
     mgletint mapping_grid)
 {
-    const auto block_idx = blockIdx.x;
-    if (block_idx >= nmygridsonlvl) return;
-
-    // Level slices are zero-padded to the largest level's grid count.
-    const auto grid_id = mygridsonlvl[block_idx];
+    if (blockIdx.x >= nmygridsonlvl) return;
+    const auto grid_id = mygridsonlvl[blockIdx.x];
     if (grid_id == 0) return;
-
     const auto igrid = grid_id - 1;
-
     const auto kk = CubeSize ? CubeSize : gridinfo[igrid].kk;
     const auto jj = CubeSize ? CubeSize : gridinfo[igrid].jj;
     const auto ii = CubeSize ? CubeSize : gridinfo[igrid].ii;
+    if (kk <= 4 || jj <= 4 || ii <= 4) return;
     const auto ip3 = ip3d[igrid] - 1;
-    // Equal-sized grids have identical traversal tables; share their cache lines.
+    // Equal-sized grids have identical traversal tables.
     const auto map_ip3 = CubeSize ? ip3d[mapping_grid] - 1 : ip3;
     extern __shared__ mgletreal cached_res[];
-    const auto nk = kk - 4, nj = jj - 4, ni = ii - 4;
-    if (nk <= 0 || nj <= 0 || ni <= 0) return;
-    const auto interior_size = ni * nj * nk;
-    // Specialize the address space so cached accesses use LDS instructions.
-    auto sweep = [&](auto cache) {
-        constexpr bool use_lds = decltype(cache)::value;
-        const auto n3dmin = 3 + 3 + 3;
-        const auto n3dmax = (ii - 2) + (jj - 2) + (kk - 2);
-        constexpr mgletint step = Backward ? 1 : -1;
-        for (mgletint m = Backward ? n3dmax : n3dmin;
-             Backward ? m >= n3dmin : m <= n3dmax; m -= step) {
-            const auto lm = static_cast<mgletint>(mip[map_ip3 + m - 1]);
-            const auto lp = static_cast<mgletint>(mip[map_ip3 + m]) - lm;
+    if ((kk - 4) * (jj - 4) * (ii - 4) <= sip_res_capacity)
+        sipiter1_grid<true>(res, rhs, lw, ls, lb, lpr, mip, idxsip,
+                            cached_res, kk, jj, ii, ip3, map_ip3);
+    else
+        sipiter1_grid<false>(res, rhs, lw, ls, lb, lpr, mip, idxsip,
+                             cached_res, kk, jj, ii, ip3, map_ip3);
+}
 
-            for (mgletint ipp = 1 + threadIdx.x; ipp <= lp; ipp += blockDim.x) {
-                const auto iacc = lm + ipp;
-                const auto sip_idx = ip3 + iacc - 1;
-                const auto local =
-                    static_cast<mgletint>(idxsip[map_ip3 + iacc - 1]) - 1;
-                const auto idx = ip3 + local;
-                mgletreal val = res[idx];
-                if constexpr (!Backward) val = (rhs[idx] + val) * lpr[sip_idx];
-                if constexpr (use_lds) {
-                    const auto k = local % kk - 2;
-                    const auto j = (local / kk) % jj - 2;
-                    const auto i = local / (kk * jj) - 2;
-                    const auto c = k + nk * (j + nj * i);
-                    val -= ck[sip_idx] * ((Backward ? k < nk - 1 : k > 0)
-                        ? cached_res[c + step] : res[idx + step]);
-                    val -= cj[sip_idx] * ((Backward ? j < nj - 1 : j > 0)
-                        ? cached_res[c + step * nk] : res[idx + step * kk]);
-                    val -= ci[sip_idx] * ((Backward ? i < ni - 1 : i > 0)
-                        ? cached_res[c + step * nk * nj] : res[idx + step * kk * jj]);
-                    cached_res[c] = val;
-                } else {
-                    val -= ck[sip_idx] * res[idx + step];
-                    val -= cj[sip_idx] * res[idx + step * kk];
-                    val -= ci[sip_idx] * res[idx + step * kk * jj];
-                    res[idx] = val;
-                }
-            }
-
-            __syncthreads();
-        }
-
-        if constexpr (use_lds || Backward) {
-            for (mgletint lin = threadIdx.x; lin < interior_size; lin += blockDim.x) {
-                const auto k = 2 + lin % nk;
-                const auto j = 2 + (lin / nk) % nj;
-                const auto i = 2 + lin / (nk * nj);
-                const auto idx = ip3 + k + j * kk + i * kk * jj;
-                const auto val = use_lds ? cached_res[lin] : res[idx];
-                if constexpr (use_lds) res[idx] = val;
-                if constexpr (Backward) dp[idx] += val;
-            }
-        }
-    };
-    if (interior_size <= sip_res_capacity) sweep(std::true_type{});
-    else sweep(std::false_type{});
+template <mgletint CubeSize>
+__global__ void sipiter2_hyperplane_level_kernel(
+    mgletreal* __restrict__ phi,
+    mgletreal* __restrict__ res,
+    const mgletreal* __restrict__ ue,
+    const mgletreal* __restrict__ un,
+    const mgletreal* __restrict__ ut,
+    const mgletifk* __restrict__ mip,
+    const mgletifk* __restrict__ idxsip,
+    mgletint nmygridsonlvl,
+    const mgletint* __restrict__ mygridsonlvl,
+    const gridinfo_t* __restrict__ gridinfo,
+    const mgletint* __restrict__ ip3d,
+    mgletint mapping_grid)
+{
+    if (blockIdx.x >= nmygridsonlvl) return;
+    const auto grid_id = mygridsonlvl[blockIdx.x];
+    if (grid_id == 0) return;
+    const auto igrid = grid_id - 1;
+    const auto kk = CubeSize ? CubeSize : gridinfo[igrid].kk;
+    const auto jj = CubeSize ? CubeSize : gridinfo[igrid].jj;
+    const auto ii = CubeSize ? CubeSize : gridinfo[igrid].ii;
+    if (kk <= 4 || jj <= 4 || ii <= 4) return;
+    const auto ip3 = ip3d[igrid] - 1;
+    const auto map_ip3 = CubeSize ? ip3d[mapping_grid] - 1 : ip3;
+    extern __shared__ mgletreal cached_res[];
+    if ((kk - 4) * (jj - 4) * (ii - 4) <= sip_res_capacity)
+        sipiter2_grid<true>(phi, res, ue, un, ut, mip, idxsip,
+                            cached_res, kk, jj, ii, ip3, map_ip3);
+    else
+        sipiter2_grid<false>(phi, res, ue, un, ut, mip, idxsip,
+                             cached_res, kk, jj, ii, ip3, map_ip3);
 }
 
 void sipiter1_hyperplane_level(
@@ -185,10 +277,9 @@ void sipiter1_hyperplane_level(
     const auto threads = ::dim3{sip_block_size<false>(config)};
 
     sip_dispatch(config.cube_size, [&](auto size) {
-        sip_hyperplane_level_kernel<false, decltype(size)::value>
+        sipiter1_hyperplane_level_kernel<decltype(size)::value>
             <<<blocks, threads, config.shared_bytes>>>(
             res.device_ptr(),
-            nullptr,
             rhs.device_ptr(),
             siplw.device_ptr(),
             sipls.device_ptr(),
@@ -227,15 +318,13 @@ void sipiter2_hyperplane_level(
     const auto threads = ::dim3{sip_block_size<true>(config)};
 
     sip_dispatch(config.cube_size, [&](auto size) {
-        sip_hyperplane_level_kernel<true, decltype(size)::value>
+        sipiter2_hyperplane_level_kernel<decltype(size)::value>
             <<<blocks, threads, config.shared_bytes>>>(
-            res.device_ptr(),
             dp.device_ptr(),
-            nullptr,
+            res.device_ptr(),
             sipue.device_ptr(),
             sipun.device_ptr(),
             siput.device_ptr(),
-            nullptr,
             miphp.device_ptr(),
             idxhp.device_ptr(),
             nmygridsonlvl,

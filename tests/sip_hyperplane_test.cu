@@ -114,9 +114,9 @@ int run_case(mgletint cube_size = 0, bool benchmark = false) {
         selected.size(), selected.data(), grids.data());
     auto forward = [&] {
         mglet::gpu::sip_dispatch(config.cube_size, [&](auto size) {
-            mglet::gpu::sip_hyperplane_level_kernel<false, decltype(size)::value>
+            mglet::gpu::sipiter1_hyperplane_level_kernel<decltype(size)::value>
                 <<<active_grids, threads, config.shared_bytes>>>(
-                d_res.ptr, nullptr, d_rhs.ptr, d_lw.ptr, d_ls.ptr, d_lb.ptr, d_lpr.ptr,
+                d_res.ptr, d_rhs.ptr, d_lw.ptr, d_ls.ptr, d_lb.ptr, d_lpr.ptr,
                 d_mip.ptr, d_indices.ptr, active_grids, d_selected.ptr,
                 d_grids.ptr, d_offsets.ptr, config.mapping_grid);
         });
@@ -124,9 +124,9 @@ int run_case(mgletint cube_size = 0, bool benchmark = false) {
     };
     auto backward = [&] {
         mglet::gpu::sip_dispatch(config.cube_size, [&](auto size) {
-            mglet::gpu::sip_hyperplane_level_kernel<true, decltype(size)::value>
+            mglet::gpu::sipiter2_hyperplane_level_kernel<decltype(size)::value>
                 <<<active_grids, threads, config.shared_bytes>>>(
-                d_res.ptr, d_dp.ptr, nullptr, d_lw.ptr, d_ls.ptr, d_lb.ptr, nullptr,
+                d_dp.ptr, d_res.ptr, d_lw.ptr, d_ls.ptr, d_lb.ptr,
                 d_mip.ptr, d_indices.ptr, active_grids, d_selected.ptr,
                 d_grids.ptr, d_offsets.ptr, config.mapping_grid);
         });
@@ -213,11 +213,11 @@ int run_case(mgletint cube_size = 0, bool benchmark = false) {
             mglet::gpu::sip_dispatch(config.cube_size, [&](auto size) {
                 GPU_CHECK(GPU_API(OccupancyMaxActiveBlocksPerMultiprocessor)(
                     &forward_blocks,
-                    mglet::gpu::sip_hyperplane_level_kernel<false, decltype(size)::value>,
+                    mglet::gpu::sipiter1_hyperplane_level_kernel<decltype(size)::value>,
                     threads, config.shared_bytes));
                 GPU_CHECK(GPU_API(OccupancyMaxActiveBlocksPerMultiprocessor)(
                     &backward_blocks,
-                    mglet::gpu::sip_hyperplane_level_kernel<true, decltype(size)::value>,
+                    mglet::gpu::sipiter2_hyperplane_level_kernel<decltype(size)::value>,
                     threads, config.shared_bytes));
             });
             const auto forward_us = measure(false);
