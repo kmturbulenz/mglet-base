@@ -4,8 +4,7 @@ MODULE conn_gpu_mod
     USE precision_mod
     USE commbuf_mod, ONLY: sendbuf, recvbuf
     USE err_mod, ONLY: errr, errr_kernel
-    USE grids_mod, ONLY: mygrids, nmygrids, level, idprocofgrd, itypboconds, &
-        maxlevel, minlevel, get_neighbours, get_mgdims
+    USE grids_mod, ONLY: level, maxlevel, minlevel, get_mgdims
     USE comms_mod, ONLY: myid, numprocs
     USE field_mod
     USE connect_core_mod
@@ -13,75 +12,118 @@ MODULE conn_gpu_mod
     USE pointers_mod, ONLY: get_ip3
     USE profile_tools_mod
 
+    ! Task-based communication for efficient execution on GPUs.
+    !
+    ! Overview
+    !   - At init, all possible exchanges (every send / receive / self
+    !     connection, for one and for two layers) are described once as
+    !     index-range boxes with a bit mask (build_boxes). The tables stay
+    !     resident on the device.
+    !   - On every call, a request word (which fields, corners, direction,
+    !     layers, levels) selects boxes from these tables. The only host work
+    !     is one integer loop over the boxes that computes the buffer offsets
+    !     and message lengths (build_variant).
+    !   - Send and receive kernels run flat over the buffer index, the
+    !     self-copy kernel runs flat over the cells of the selected boxes.
+
     IMPLICIT NONE (type, external)
     PRIVATE
 
+    ! Bits of the box mask
+    !   bits 0..5: field v1, v2, v3, s1, s2, s3 is carried when the call has
+    !              normal=.TRUE. (without normal, every present field is
+    !              carried by every box)
+    INTEGER(int32), PARAMETER :: bit_edge = 6
+    INTEGER(int32), PARAMETER :: bit_corner = 7
+    INTEGER(int32), PARAMETER :: bit_even = 8      ! faces 2, 4, 6
+    INTEGER(int32), PARAMETER :: bit_odd = 9       ! faces 1, 3, 5
+    INTEGER(int32), PARAMETER :: bit_layer1 = 10   ! region for layers=1
+    INTEGER(int32), PARAMETER :: bit_layer2 = 11   ! region for layers=2
+    INTEGER(int32), PARAMETER :: allfields = 63
+
+    ! One MPI message to or from a neighbour rank
     TYPE :: mpitask_t
         INTEGER(intk) :: iprocnbr
         INTEGER(intk) :: messagelength
         INTEGER(intk) :: counter
     END TYPE mpitask_t
 
-    TYPE :: buffertask_t
-        INTEGER(intk) :: fieldid
-        INTEGER(intk) :: icount
+    ! Region of a grid that is packed (send) or unpacked (receive)
+    TYPE :: xbox_t
         INTEGER(intk) :: igrid
-        INTEGER(intk) :: istart
-        INTEGER(intk) :: istop
-        INTEGER(intk) :: jstart
-        INTEGER(intk) :: jstop
-        INTEGER(intk) :: kstart
-        INTEGER(intk) :: kstop
-    END TYPE buffertask_t
+        INTEGER(intk) :: istart, istop, jstart, jstop, kstart, kstop
+        INTEGER(intk) :: area
+        INTEGER(intk) :: ilevel    ! level of the receiving grid
+        INTEGER(intk) :: peer      ! rank of the communication partner
+        INTEGER(int32) :: mask
+    END TYPE xbox_t
 
-    TYPE :: selftask_t
-        INTEGER(intk) :: fieldid
-        INTEGER(intk) :: igrid
-        INTEGER(intk) :: igrid_d
-        INTEGER(intk) :: istart
-        INTEGER(intk) :: istop
-        INTEGER(intk) :: jstart
-        INTEGER(intk) :: jstop
-        INTEGER(intk) :: kstart
-        INTEGER(intk) :: kstop
-        INTEGER(intk) :: istart_d
-        INTEGER(intk) :: istop_d
-        INTEGER(intk) :: jstart_d
-        INTEGER(intk) :: jstop_d
-        INTEGER(intk) :: kstart_d
-        INTEGER(intk) :: kstop_d
-    END TYPE selftask_t
+    ! Direct copy between two grids of this rank
+    TYPE :: selfbox_t
+        INTEGER(intk) :: igrid, igrid_d
+        INTEGER(intk) :: ip3, ip3_d
+        INTEGER(intk) :: kk, jj, kk_d, jj_d
+        ! Origin and extents of the destination region
+        INTEGER(intk) :: istart_d, jstart_d, kstart_d
+        INTEGER(intk) :: nj, nk
+        ! Source index minus destination index
+        INTEGER(intk) :: ioff, joff, koff
+        INTEGER(intk) :: area
+        INTEGER(intk) :: ilevel
+        INTEGER(int32) :: mask
+    END TYPE selfbox_t
 
-    ! Lists that hold the send and receive request arrays
+    ! A box selected for the current call: its position in the message
+    ! buffer and the fields it carries (bit f-1 set for field f)
+    TYPE :: actbox_t
+        INTEGER(intk) :: off
+        INTEGER(intk) :: ibox
+        INTEGER(int32) :: fm
+    END TYPE actbox_t
+
+    ! Static tables, built once in init_conn_gpu
+    INTEGER(intk) :: nsendbox = 0, nrecvbox = 0, nselfbox = 0
+    TYPE(xbox_t), ALLOCATABLE :: sendbox(:), recvbox(:)
+    TYPE(selfbox_t), ALLOCATABLE :: selfbox(:)
+    ! Cumulative number of cells of the self boxes, cumself(0) = 0
+    INTEGER(intk), ALLOCATABLE :: cumself(:)
+    ! First and last self box of a (level, layer), host only
+    INTEGER(intk), ALLOCATABLE :: lvlfirst(:, :), lvllast(:, :)
+    !$omp declare target(sendbox, recvbox, selfbox, cumself)
+
+    ! The layout of the buffers for one request (variant): the boxes that
+    ! take part, their positions in the buffers, the MPI messages and the
+    ! range of self boxes. It depends on the request only, so it is built once
+    ! and reused (get_variant). The active boxes of all variants are stored
+    ! in one pool on the device, one column per variant.
+    TYPE :: variant_t
+        LOGICAL :: valid = .FALSE.
+        LOGICAL :: pinned = .FALSE.
+        INTEGER(int64) :: lastuse = 0
+        INTEGER(intk) :: key(6) = 0
+        INTEGER(intk) :: nsendact = 0, nrecvact = 0
+        INTEGER(intk) :: nsendtotal = 0, nrecvtotal = 0
+        INTEGER(intk) :: selffirst = 1, selflast = 0
+        INTEGER(intk) :: nsendmsg = 0, nrecvmsg = 0
+        TYPE(mpitask_t), ALLOCATABLE :: sendmsgs(:), recvmsgs(:)
+    END TYPE variant_t
+
+    ! Slots 1..npinned hold the requests that are built at init and kept for
+    ! the whole run (pinned), the following ndynamic slots are filled on
+    ! first use and reused least-recently-used first.
+    INTEGER(intk), PARAMETER :: ndynamic = 32
+    INTEGER(intk) :: npinned = 0, nslots = 0
+    ! Counts the calls to order the variants by last use. It stays 64 bit:
+    ! a 32 bit counter would overflow after about 2e9 calls.
+    INTEGER(int64) :: usecount = 0
+    TYPE(variant_t), ALLOCATABLE :: variants(:)
+    TYPE(actbox_t), ALLOCATABLE :: sendact(:, :), recvact(:, :)
+    !$omp declare target(sendact, recvact)
+
+    ! Request arrays
     TYPE(MPI_Request), ALLOCATABLE :: sendreqs(:), recvreqs(:)
-    INTEGER(int32), ALLOCATABLE :: sendlist(:), recvlist(:)
-    INTEGER(intk), ALLOCATABLE :: recvidxlist(:, :)
+    TYPE(MPI_Status), ALLOCATABLE :: recvstatus(:)
     INTEGER(intk) :: nsend, nrecv
-
-    ! Task extents
-    INTEGER(intk) :: maxsendtasks, maxrecvtasks
-    INTEGER(intk) :: maxselftasks
-    INTEGER(intk) :: maxmpisendtasks, maxmpirecvtasks
-
-    ! Workpackages containing individual tasks for packing / unpacking
-    TYPE(buffertask_t), ALLOCATABLE :: sendtasks(:), recvtasks(:)
-    TYPE(selftask_t), ALLOCATABLE :: selftasks(:)
-    TYPE(mpitask_t), ALLOCATABLE :: mpisendtasks(:), mpirecvtasks(:)
-    !$omp declare target(sendtasks, recvtasks, selftasks)
-
-    ! Type to hold condensed task arrays to execute a certain type of conn
-    TYPE :: work_t
-        LOGICAL :: is_init = .FALSE.
-        TYPE(buffertask_t), ALLOCATABLE :: sendtasks(:)
-        TYPE(buffertask_t), ALLOCATABLE :: recvtasks(:)
-        TYPE(selftask_t), ALLOCATABLE :: selftasks(:)
-        TYPE(mpitask_t), ALLOCATABLE :: mpisendtasks(:)
-        TYPE(mpitask_t), ALLOCATABLE :: mpirecvtasks(:)
-    END TYPE work_t
-
-    ! Multidimensional array to store work_t for different conn types
-    TYPE(work_t), ALLOCATABLE, TARGET :: workrecords(:, :, :, :, :, :)
-    LOGICAL :: is_recording = .FALSE.
 
     ! Pointers to fields passed to conn_gpu, point to dummy field if not present
     TYPE(field_t), POINTER :: f1 => NULL(), f2 => NULL(), f3 => NULL(), &
@@ -103,13 +145,10 @@ CONTAINS
 
         ! Local variables
         TYPE(field_t), POINTER :: dummy
-        INTEGER(intk) :: minconlvl, maxconlvl, nplane, fwd, nvars
+        INTEGER(intk) :: minconlvl, maxconlvl, nplane, fwd
         LOGICAL :: vertices, normal2
-        CHARACTER(len=1) :: flag
-
-        ! Indices for the position within the workrecords array
-        INTEGER(intk) :: idx_ilevel, idx_layers, idx_args, idx_corners, &
-            idx_normal, idx_forward
+        INTEGER(int32) :: reqf, relax, excluded
+        INTEGER(intk) :: islot
 
         IF (.NOT. is_init) CALL errr(__FILE__, __LINE__)
 
@@ -140,35 +179,26 @@ CONTAINS
             END IF
             minconlvl = ilevel
             maxconlvl = ilevel
-            idx_ilevel = ilevel
         ELSE
             minconlvl = minlevel
             maxconlvl = maxlevel
-            idx_ilevel = maxlevel+1
         END IF
 
         nplane = 1
-        idx_layers = 1
         IF (PRESENT(layers)) THEN
             nplane = layers
-            idx_layers = layers
         END IF
         IF (nplane < 1 .OR. nplane > 2) THEN
             CALL errr(__FILE__, __LINE__)
         END IF
 
         vertices = .FALSE.
-        idx_corners = 0
         IF (PRESENT(corners)) THEN
             vertices = corners
-            IF (corners) THEN
-                idx_corners = 1
-            END IF
         END IF
 
         ! As in connect2, corners forbid explicit forward and normal arguments.
         fwd = 0
-        idx_forward = 0
         IF (PRESENT(forward)) THEN
             IF (vertices) THEN
                 CALL errr(__FILE__, __LINE__)
@@ -178,95 +208,62 @@ CONTAINS
             ELSE IF (forward < 0) THEN
                 fwd = -1
             END IF
-            idx_forward = fwd
         END IF
 
-        flag = ' '
         IF (PRESENT(ityp)) THEN
             WRITE(*, *) "ITYP is not supported by conn_gpu."
             CALL errr(__FILE__, __LINE__)
         END IF
 
-        idx_args = 0
-        nvars = 0
+        ! Fields that are part of the request, bit f-1 for field f
+        reqf = 0
         IF (PRESENT(v1)) THEN
             f1 => v1
-            nvars = nvars + 1
-            idx_args = idx_args + 1 * 2**(0)
+            reqf = IBSET(reqf, 0)
         END IF
         IF (PRESENT(v2)) THEN
             f2 => v2
-            nvars = nvars + 1
-            idx_args = idx_args + 1 * 2**(1)
+            reqf = IBSET(reqf, 1)
         END IF
         IF (PRESENT(v3)) THEN
             f3 => v3
-            nvars = nvars + 1
-            idx_args = idx_args + 1 * 2**(2)
+            reqf = IBSET(reqf, 2)
         END IF
         IF (PRESENT(s1)) THEN
             f4 => s1
-            nvars = nvars + 1
-            idx_args = idx_args + 1 * 2**(3)
+            reqf = IBSET(reqf, 3)
         END IF
         IF (PRESENT(s2)) THEN
             f5 => s2
-            nvars = nvars + 1
-            idx_args = idx_args + 1 * 2**(4)
+            reqf = IBSET(reqf, 4)
         END IF
         IF (PRESENT(s3)) THEN
             f6 => s3
-            nvars = nvars + 1
-            idx_args = idx_args + 1 * 2**(5)
+            reqf = IBSET(reqf, 5)
         END IF
-        IF (nvars == 0) THEN
+        IF (reqf == 0) THEN
             CALL errr(__FILE__, __LINE__)
         END IF
 
         normal2 = .FALSE.
-        idx_normal = 0
         IF (PRESENT(normal)) THEN
             IF (vertices) THEN
                 CALL errr(__FILE__, __LINE__)
             END IF
             normal2 = normal
-            IF (normal) THEN
-                idx_normal = 1
-            END IF
         END IF
         IF (normal2) THEN
             IF (.NOT. PRESENT(v1)) THEN
                 WRITE(*, *) "normal=.TRUE. require a vector v1, v2, v3."
                 CALL errr(__FILE__, __LINE__)
             END IF
-            nvars = nvars - 2
         END IF
 
-        ! Looking up the workpackage in the workrecords array
-        ASSOCIATE(wptr => workrecords(idx_ilevel, idx_layers, idx_args, &
-            idx_corners, idx_normal, idx_forward))
+        CALL make_request(vertices, normal2, fwd, nplane, excluded, relax)
 
-        IF (is_recording) THEN
-            ! During the recording phase, the workpackage is not yet initialized
-            ! and needs to be created. Tasks arrays are offloaded for later
-            ! efficient task execution on device
-            CALL recording_pass(wptr, minconlvl, maxconlvl, nplane, vertices, &
-                normal2, fwd, flag, nvars, v1, v2, v3, s1, s2, s3)
-        ELSE
-            IF (wptr%is_init) THEN
-                ! Using recorded workpackage with tasks arrays on device
-                CALL recorded_conn(wptr)
-            ELSE
-                ! Using just-in-time (jit) variant, where a non-recorded
-                ! workpackage is assembled on CPU and offloaded to device
-                ! right before execution. If overheads are too high, the jit
-                ! variant can be avoided by recording the relevant workpackage.
-                CALL jit_conn(minconlvl, maxconlvl, nplane, vertices, normal2, &
-                    fwd, flag, nvars, v1, v2, v3, s1, s2, s3)
-            END IF
-        END IF
-
-        END ASSOCIATE
+        CALL get_variant(minconlvl, maxconlvl, nplane, excluded, relax, reqf, &
+            islot)
+        CALL execute_variant(islot, excluded, relax, reqf)
 
         f1 => NULL()
         f2 => NULL()
@@ -279,144 +276,473 @@ CONTAINS
     END SUBROUTINE conn_gpu
 
 
-    SUBROUTINE jit_conn(minconlvl, maxconlvl, nplane, vertices, normal2, fwd, &
-            flag, nvars, v1, v2, v3, s1, s2, s3)
+    ! Translates the options of a call into the two words that select boxes
+    ! and fields: "excluded" are the bits of the box mask that must not be
+    ! set, "relax" is OR-ed to the mask before the fields are selected.
+    PURE SUBROUTINE make_request(vertices, normal2, fwd, nplane, excluded, &
+            relax)
+        ! Subroutine arguments
+        LOGICAL, INTENT(in) :: vertices, normal2
+        INTEGER(intk), INTENT(in) :: fwd, nplane
+        INTEGER(int32), INTENT(out) :: excluded, relax
+
+        ! Without normal, every present field is carried by every box
+        relax = allfields
+        IF (normal2) relax = 0
+
+        ! Bits of the box mask that must not be set for a box to take part
+        excluded = 0
+        IF (.NOT. vertices) THEN
+            excluded = IBSET(excluded, bit_edge)
+            excluded = IBSET(excluded, bit_corner)
+        END IF
+        IF (fwd == 1) excluded = IBSET(excluded, bit_even)
+        IF (fwd == -1) excluded = IBSET(excluded, bit_odd)
+        IF (nplane == 1) THEN
+            excluded = IBSET(excluded, bit_layer2)
+        ELSE
+            excluded = IBSET(excluded, bit_layer1)
+        END IF
+    END SUBROUTINE make_request
+
+
+    ! Key of a request: everything that decides which boxes and fields take
+    ! part in a call
+    PURE FUNCTION request_key(minconlvl, maxconlvl, nplane, excluded, relax, &
+            reqf) RESULT(key)
+        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
+        INTEGER(intk) :: key(6)
+
+        key = [minconlvl, maxconlvl, nplane, INT(excluded, intk), &
+            INT(relax, intk), INT(reqf, intk)]
+    END FUNCTION request_key
+
+
+    ! Returns the slot that holds the layout for a request. A layout that is
+    ! cached is reused, otherwise it is built into a free dynamic slot or
+    ! into the least recently used one. Pinned slots are never reused.
+    SUBROUTINE get_variant(minconlvl, maxconlvl, nplane, excluded, relax, &
+            reqf, slot)
         ! Subroutine arguments
         INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
-        LOGICAL, INTENT(in) :: vertices, normal2
-        INTEGER(intk), INTENT(in) :: fwd
-        CHARACTER(len=1), INTENT(in) :: flag
-        INTEGER(intk), INTENT(in) :: nvars
-        TYPE(field_t), OPTIONAL, INTENT(inout) :: v1, v2, v3, s1, s2, s3
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
+        INTEGER(intk), INTENT(out) :: slot
 
         ! Local variables
-        INTEGER(intk) :: nsendtasks, nrecvtasks
-        INTEGER(intk) :: nselftasks
-        INTEGER(intk) :: nmpisendtasks
+        INTEGER(intk) :: key(6)
+        INTEGER(intk) :: i
 
-        ! Manufacturing the workpackage just in-time and execute
-        CALL prepare_tasks_all(sendtasks, nsendtasks, &
-            selftasks, nselftasks, mpisendtasks, nmpisendtasks, &
-            minconlvl, maxconlvl, nplane, vertices, &
-            normal2, fwd, flag, nvars, v1, v2, v3, s1, s2, s3)
+        key = request_key(minconlvl, maxconlvl, nplane, excluded, relax, reqf)
+        usecount = usecount + 1
 
-        !$omp target update to( &
-        !$omp&  sendtasks(1:nsendtasks+1), &
-        !$omp&  selftasks(1:nselftasks+1)) nowait
+        DO i = 1, nslots
+            IF (variants(i)%valid) THEN
+                IF (ALL(variants(i)%key == key)) THEN
+                    variants(i)%lastuse = usecount
+                    slot = i
+                    RETURN
+                END IF
+            END IF
+        END DO
 
-        CALL recv_mpi_all(minconlvl, maxconlvl, nplane, vertices, &
-            normal2, fwd, flag, nvars)
-
-        !$omp taskwait
-
-        CALL process_sendtasks(nsendtasks, sendtasks)
-        CALL process_mpisend(nmpisendtasks, mpisendtasks)
-        CALL process_selftasks(nselftasks, selftasks)
-
-        CALL prepare_recvtasks_all(recvtasks, nrecvtasks, &
-            nplane, normal2, flag, v1, v2, v3, s1, s2, s3)
-
-        !$omp target update to(recvtasks(1:nrecvtasks+1))
-
-        CALL process_recvtasks(nrecvtasks, recvtasks)
-    END SUBROUTINE jit_conn
-
-
-    SUBROUTINE recorded_conn(wptr)
-        ! Subroutine arguments
-        TYPE(work_t), INTENT(in) :: wptr
-
-        ! Local variables
-        INTEGER(intk) :: nsendtasks, nrecvtasks
-        INTEGER(intk) :: nselftasks
-        INTEGER(intk) :: nmpisendtasks, nmpirecvtasks
-
-        ! Using the (offloaded) workpackage from the workrecords array
-        nmpirecvtasks = SIZE(wptr%mpirecvtasks) - 1
-        nmpisendtasks = SIZE(wptr%mpisendtasks) - 1
-        nsendtasks = SIZE(wptr%sendtasks) - 1
-        nselftasks = SIZE(wptr%selftasks) - 1
-        nrecvtasks = SIZE(wptr%recvtasks) - 1
-
-        CALL process_mpirecv(nmpirecvtasks, wptr%mpirecvtasks)
-        CALL process_sendtasks(nsendtasks, wptr%sendtasks)
-        CALL process_mpisend(nmpisendtasks, wptr%mpisendtasks)
-        CALL process_selftasks(nselftasks, wptr%selftasks)
-        CALL MPI_Waitall(nrecv, recvreqs, MPI_STATUSES_IGNORE)
-        CALL process_recvtasks(nrecvtasks, wptr%recvtasks)
-        CALL MPI_Waitall(nsend, sendreqs, MPI_STATUSES_IGNORE)
-    END SUBROUTINE recorded_conn
-
-
-    SUBROUTINE recording_pass(wptr, minconlvl, maxconlvl, nplane, vertices, &
-            normal2, fwd, flag, nvars, v1, v2, v3, s1, s2, s3)
-        ! Subroutine arguments
-        TYPE(work_t), INTENT(inout) :: wptr
-        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
-        LOGICAL, INTENT(in) :: vertices, normal2
-        INTEGER(intk), INTENT(in) :: fwd
-        CHARACTER(len=1), INTENT(in) :: flag
-        INTEGER(intk), INTENT(in) :: nvars
-        TYPE(field_t), OPTIONAL, INTENT(inout) :: v1, v2, v3, s1, s2, s3
-
-        ! Local variables
-        INTEGER(intk) :: nsendtasks, nrecvtasks
-        INTEGER(intk) :: nselftasks
-        INTEGER(intk) :: nmpisendtasks, nmpirecvtasks
-
-        IF (wptr%is_init) THEN
-            WRITE(*, *) "Combination already recorded."
-            CALL errr(__FILE__, __LINE__)
+        ! Not cached: take a free dynamic slot or the least recently used
+        slot = 0
+        DO i = npinned + 1, nslots
+            IF (.NOT. variants(i)%valid) THEN
+                slot = i
+                EXIT
+            END IF
+        END DO
+        IF (slot == 0) THEN
+            slot = npinned + 1
+            DO i = npinned + 2, nslots
+                IF (variants(i)%lastuse < variants(slot)%lastuse) slot = i
+            END DO
         END IF
 
-        ! It is necessary to execute one cycle with communication
-        ! as otherwise many valuable checks are not possible
+        CALL build_variant(slot, minconlvl, maxconlvl, nplane, excluded, &
+            relax, reqf)
+        variants(slot)%key = key
+        variants(slot)%lastuse = usecount
+        variants(slot)%valid = .TRUE.
+    END SUBROUTINE get_variant
 
-        CALL prepare_mpirecvtasks(mpirecvtasks, nmpirecvtasks, &
-            minconlvl, maxconlvl, nplane, vertices, normal2, fwd, &
-            flag, nvars)
 
-        CALL prepare_tasks_all(sendtasks, nsendtasks, &
-            selftasks, nselftasks, mpisendtasks, nmpisendtasks, &
-            minconlvl, maxconlvl, nplane, vertices, &
-            normal2, fwd, flag, nvars, v1, v2, v3, s1, s2, s3)
+    ! Builds the layout of a request into the next pinned slot
+    SUBROUTINE pin_variant(ipin, minconlvl, maxconlvl, nplane, vertices, &
+            normal2, fwd, reqf)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(inout) :: ipin
+        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane, fwd
+        LOGICAL, INTENT(in) :: vertices, normal2
+        INTEGER(int32), INTENT(in) :: reqf
 
-        !$omp target update to( &
-        !$omp&  sendtasks(1:nsendtasks+1), &
-        !$omp&  selftasks(1:nselftasks+1))
+        ! Local variables
+        INTEGER(int32) :: excluded, relax
 
-        CALL process_mpirecv(nmpirecvtasks, mpirecvtasks)
-        CALL process_sendtasks(nsendtasks, sendtasks)
-        CALL process_mpisend(nmpisendtasks, mpisendtasks)
-        CALL process_selftasks(nselftasks, selftasks)
-        CALL prepare_recvtasks_all(recvtasks, nrecvtasks, &
-            nplane, normal2, flag, v1, v2, v3, s1, s2, s3)
+        ipin = ipin + 1
+        IF (ipin > npinned) CALL errr(__FILE__, __LINE__)
 
-        !$omp target update to(recvtasks(1:nrecvtasks+1))
-        CALL process_recvtasks(nrecvtasks, recvtasks)
+        CALL make_request(vertices, normal2, fwd, nplane, excluded, relax)
+        CALL build_variant(ipin, minconlvl, maxconlvl, nplane, excluded, &
+            relax, reqf)
+        variants(ipin)%key = request_key(minconlvl, maxconlvl, nplane, &
+            excluded, relax, reqf)
+        variants(ipin)%pinned = .TRUE.
+        variants(ipin)%valid = .TRUE.
+    END SUBROUTINE pin_variant
 
-        ! Allocate the workpackage arrays in the exact sizes
-        ALLOCATE(wptr%sendtasks(nsendtasks+1))
-        ALLOCATE(wptr%recvtasks(nrecvtasks+1))
-        ALLOCATE(wptr%selftasks(nselftasks+1))
-        ALLOCATE(wptr%mpisendtasks(nmpisendtasks+1))
-        ALLOCATE(wptr%mpirecvtasks(nmpirecvtasks+1))
 
-        ! Store the workpackage in the workrecords array and map
-        wptr%sendtasks = sendtasks(1:nsendtasks+1)
-        wptr%recvtasks = recvtasks(1:nrecvtasks+1)
-        wptr%selftasks = selftasks(1:nselftasks+1)
-        wptr%mpisendtasks = mpisendtasks(1:nmpisendtasks+1)
-        wptr%mpirecvtasks = mpirecvtasks(1:nmpirecvtasks+1)
+    ! Pins the layouts of the requests that the pressure solver makes, so
+    ! that they are never rebuilt or evicted. A request that is missing here
+    ! only costs the build on its first use. Keep npinned (init_conn_gpu) in
+    ! sync with the number of requests below.
+    SUBROUTINE prebuild_variants()
+        ! Subroutine arguments
+        ! none...
 
-        !$omp target enter data map(to: &
-        !$omp&  wptr%sendtasks(1:nsendtasks+1), &
-        !$omp&  wptr%recvtasks(1:nrecvtasks+1), &
-        !$omp&  wptr%selftasks(1:nselftasks+1))
+        ! Local variables
+        INTEGER(intk) :: ilvl, ipin
+        INTEGER(int32) :: reqf_s, reqf_vs
 
-        ! Mark the workpackage as initialized
-        wptr%is_init = .TRUE.
-    END SUBROUTINE recording_pass
+        reqf_s = IBSET(0_int32, 3)         ! s1
+        reqf_vs = IOR(7_int32, reqf_s)     ! v1, v2, v3 and s1
+
+        ipin = 0
+        DO ilvl = minlevel, maxlevel
+            ! Inner iterations: conn(ilevel, 1, s1=...), also with forward=-1
+            CALL pin_variant(ipin, ilvl, ilvl, 1_intk, .FALSE., .FALSE., &
+                0_intk, reqf_s)
+            CALL pin_variant(ipin, ilvl, ilvl, 1_intk, .FALSE., .FALSE., &
+                -1_intk, reqf_s)
+
+            ! conn(ilevel, 2, v1=u, v2=v, v3=w, s1=p, corners=.TRUE.)
+            CALL pin_variant(ipin, ilvl, ilvl, 2_intk, .TRUE., .FALSE., &
+                0_intk, reqf_vs)
+        END DO
+
+        ! Outer iterations: conn(layers=1, s1=...)
+        CALL pin_variant(ipin, minlevel, maxlevel, 1_intk, .FALSE., .FALSE., &
+            0_intk, reqf_s)
+
+        IF (ipin /= npinned) CALL errr(__FILE__, __LINE__)
+    END SUBROUTINE prebuild_variants
+
+
+    ! Selects the boxes of a request, computes where each of them goes in the
+    ! message buffers and sets up the MPI messages, and copies the boxes to
+    ! the device. Host only, no MPI calls.
+    SUBROUTINE build_variant(slot, minconlvl, maxconlvl, nplane, excluded, &
+            relax, reqf)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: slot
+        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
+
+        ! Local variables
+        INTEGER(intk) :: ifirst, ilast, nsa, nra
+
+        CALL profile_range_push("build_variant")
+
+        CALL layout_boxes(nsendbox, sendbox, excluded, relax, reqf, &
+            minconlvl, maxconlvl, buffer_limit(SIZE(sendbuf, kind=int64)), &
+            variants(slot)%nsendact, sendact(:, slot), &
+            variants(slot)%nsendmsg, variants(slot)%sendmsgs, &
+            variants(slot)%nsendtotal)
+        CALL layout_boxes(nrecvbox, recvbox, excluded, relax, reqf, &
+            minconlvl, maxconlvl, buffer_limit(SIZE(recvbuf, kind=int64)), &
+            variants(slot)%nrecvact, recvact(:, slot), &
+            variants(slot)%nrecvmsg, variants(slot)%recvmsgs, &
+            variants(slot)%nrecvtotal)
+
+        ! Self boxes are sorted by layer and level, so the boxes of this
+        ! request are one contiguous range of cells
+        ifirst = lvlfirst(minconlvl, nplane)
+        ilast = lvllast(maxconlvl, nplane)
+        variants(slot)%selffirst = cumself(ifirst-1) + 1
+        variants(slot)%selflast = cumself(ilast)
+
+        ! Copy the boxes for the send and receive kernels to the device
+        nsa = variants(slot)%nsendact
+        nra = variants(slot)%nrecvact
+        IF (nsa > 0) THEN
+            !$omp target update to(sendact(1:nsa, slot))
+        END IF
+        IF (nra > 0) THEN
+            !$omp target update to(recvact(1:nra, slot))
+        END IF
+
+        CALL profile_range_pop()
+    END SUBROUTINE build_variant
+
+
+    ! Number of values of a buffer, limited to what an intk can count. This is
+    ! the one place where a 64 bit size is converted, the buffers are sized
+    ! with 64 bit integers in commbuf_mod.
+    PURE FUNCTION buffer_limit(n) RESULT(lim)
+        INTEGER(int64), INTENT(in) :: n
+        INTEGER(intk) :: lim
+
+        lim = INT(MIN(n, INT(HUGE(lim), int64)), intk)
+    END FUNCTION buffer_limit
+
+
+    ! Loops over all boxes in their fixed order and lists those that take
+    ! part in this call. A box carries POPCNT(fm) fields, each one in a
+    ! contiguous block of "area" values. The blocks of all boxes of a peer
+    ! form one message and the messages of all peers follow each other in the
+    ! buffer, so "off" is a running offset over the whole buffer.
+    SUBROUTINE layout_boxes(nbox, boxes, excluded, relax, reqf, minconlvl, &
+            maxconlvl, bufsize, nact, act, nmsg, msgs, ntotal)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: nbox
+        TYPE(xbox_t), INTENT(in) :: boxes(:)
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
+        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl
+        INTEGER(intk), INTENT(in) :: bufsize
+        INTEGER(intk), INTENT(out) :: nact
+        TYPE(actbox_t), INTENT(inout) :: act(:)
+        INTEGER(intk), INTENT(out) :: nmsg
+        TYPE(mpitask_t), INTENT(inout) :: msgs(:)
+        INTEGER(intk), INTENT(out) :: ntotal
+
+        ! Local variables
+        INTEGER(intk) :: ibox, nf, counter, msglen
+        INTEGER(int32) :: fm
+        LOGICAL :: endofpeer
+
+        nact = 0
+        nmsg = 0
+        counter = 0
+        msglen = 0
+
+        DO ibox = 1, nbox
+            fm = 0
+            IF (boxes(ibox)%ilevel >= minconlvl &
+                    .AND. boxes(ibox)%ilevel <= maxconlvl) THEN
+                fm = box_fields(boxes(ibox)%mask, excluded, relax, reqf)
+            END IF
+
+            IF (fm /= 0) THEN
+                nact = nact + 1
+                act(nact)%ibox = ibox
+                act(nact)%off = counter + msglen
+                act(nact)%fm = fm
+
+                ! Check that the buffer does not overflow (before adding, so
+                ! that the sum itself cannot overflow)
+                nf = POPCNT(fm)
+                IF (boxes(ibox)%area > 0) THEN
+                    IF (nf > (bufsize - counter - msglen) &
+                            / boxes(ibox)%area) THEN
+                        CALL errr(__FILE__, __LINE__)
+                    END IF
+                END IF
+                msglen = msglen + nf*boxes(ibox)%area
+            END IF
+
+            ! A message ends with the last box of a peer
+            IF (msglen > 0) THEN
+                IF (ibox == nbox) THEN
+                    endofpeer = .TRUE.
+                ELSE
+                    endofpeer = (boxes(ibox+1)%peer /= boxes(ibox)%peer)
+                END IF
+
+                IF (endofpeer) THEN
+                    nmsg = nmsg + 1
+                    msgs(nmsg)%iprocnbr = boxes(ibox)%peer
+                    msgs(nmsg)%messagelength = msglen
+                    msgs(nmsg)%counter = counter
+                    counter = counter + msglen
+                    msglen = 0
+                END IF
+            END IF
+        END DO
+
+        ntotal = counter
+    END SUBROUTINE layout_boxes
+
+
+    ! Decides whether a box takes part in a call and which fields it carries.
+    ! Used on host and device. The result has bit f-1 set for each field f
+    ! that the box carries, and is zero if the box does not take part.
+    PURE FUNCTION box_fields(mask, excluded, relax, reqf) RESULT(fm)
+        !$omp declare target
+        INTEGER(int32), INTENT(in) :: mask, excluded, relax, reqf
+        INTEGER(int32) :: fm
+
+        IF (IAND(mask, excluded) /= 0) THEN
+            fm = 0
+        ELSE
+            fm = IAND(IAND(IOR(mask, relax), reqf), allfields)
+        END IF
+    END FUNCTION box_fields
+
+
+    ! The k-th (counting from zero) set bit of fm among the bits 0..5, as
+    ! field number 1..6. Returns 0 if there is no such bit.
+    PURE FUNCTION nth_set_bit(fm, k) RESULT(f)
+        !$omp declare target
+        INTEGER(int32), INTENT(in) :: fm
+        INTEGER(intk), INTENT(in) :: k
+        INTEGER(int32) :: f
+
+        INTEGER(int32) :: i
+        INTEGER(intk) :: cnt
+
+        f = 0
+        cnt = 0
+        DO i = 1, 6
+            IF (BTEST(fm, i-1)) THEN
+                IF (cnt == k) THEN
+                    f = i
+                    EXIT
+                END IF
+                cnt = cnt + 1
+            END IF
+        END DO
+    END FUNCTION nth_set_bit
+
+
+    ! Index of the box in the active list that contains buffer position t
+    ! (zero based): the last entry with off <= t
+    FUNCTION find_act(nact, act, t) RESULT(ia)
+        !$omp declare target
+        INTEGER(intk), INTENT(in) :: nact
+        TYPE(actbox_t), INTENT(in) :: act(nact)
+        INTEGER(intk), INTENT(in) :: t
+        INTEGER(intk) :: ia
+
+        INTEGER(intk) :: lo, hi, mid
+
+        lo = 1
+        hi = nact
+        DO WHILE (lo < hi)
+            mid = (lo + hi + 1) / 2
+            IF (act(mid)%off <= t) THEN
+                lo = mid
+            ELSE
+                hi = mid - 1
+            END IF
+        END DO
+        ia = lo
+    END FUNCTION find_act
+
+
+    ! Index of the self box that contains cell number t (one based): the
+    ! first box with cum(ib) >= t
+    FUNCTION find_box(nbox, cum, t) RESULT(ib)
+        !$omp declare target
+        INTEGER(intk), INTENT(in) :: nbox
+        INTEGER(intk), INTENT(in) :: cum(0:nbox)
+        INTEGER(intk), INTENT(in) :: t
+        INTEGER(intk) :: ib
+
+        INTEGER(intk) :: lo, hi, mid
+
+        lo = 1
+        hi = nbox
+        DO WHILE (lo < hi)
+            mid = (lo + hi) / 2
+            IF (cum(mid) >= t) THEN
+                hi = mid
+            ELSE
+                lo = mid + 1
+            END IF
+        END DO
+        ib = lo
+    END FUNCTION find_box
+
+
+    ! Value of field f (1..6) at position idx
+    FUNCTION pick_field(f, idx, a1, a2, a3, a4, a5, a6) RESULT(val)
+        !$omp declare target
+        INTEGER(int32), INTENT(in) :: f
+        INTEGER(intk), INTENT(in) :: idx
+        REAL(realk), INTENT(in) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
+        REAL(realk) :: val
+
+        val = 0.0_realk
+        SELECT CASE (f)
+        CASE (1)
+            val = a1(idx)
+        CASE (2)
+            val = a2(idx)
+        CASE (3)
+            val = a3(idx)
+        CASE (4)
+            val = a4(idx)
+        CASE (5)
+            val = a5(idx)
+        CASE (6)
+            val = a6(idx)
+        CASE DEFAULT
+            CALL errr_kernel(__FILE__, __LINE__)
+        END SELECT
+    END FUNCTION pick_field
+
+
+    ! Sets field f (1..6) at position idx
+    SUBROUTINE put_field(f, idx, val, a1, a2, a3, a4, a5, a6)
+        !$omp declare target
+        INTEGER(int32), INTENT(in) :: f
+        INTEGER(intk), INTENT(in) :: idx
+        REAL(realk), INTENT(in) :: val
+        REAL(realk), INTENT(inout) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
+
+        SELECT CASE (f)
+        CASE (1)
+            a1(idx) = val
+        CASE (2)
+            a2(idx) = val
+        CASE (3)
+            a3(idx) = val
+        CASE (4)
+            a4(idx) = val
+        CASE (5)
+            a5(idx) = val
+        CASE (6)
+            a6(idx) = val
+        CASE DEFAULT
+            CALL errr_kernel(__FILE__, __LINE__)
+        END SELECT
+    END SUBROUTINE put_field
+
+
+    ! Executes the exchange of a request: receives are posted first, then
+    ! the send buffers are packed and sent, the self copies are done while
+    ! the messages are on their way, and finally the received data is
+    ! unpacked.
+    SUBROUTINE execute_variant(slot, excluded, relax, reqf)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: slot
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
+
+        ! Local variables
+        INTEGER(intk) :: i
+        INTEGER(int32) :: recvmessagelen
+
+        CALL process_mpirecv(variants(slot)%nrecvmsg, variants(slot)%recvmsgs)
+
+        CALL process_sendtasks(slot)
+        CALL process_mpisend(variants(slot)%nsendmsg, variants(slot)%sendmsgs)
+        CALL process_selftasks(slot, excluded, relax, reqf)
+
+        CALL MPI_Waitall(nrecv, recvreqs, recvstatus)
+
+        ! Security check -- not possible before message arrival
+        DO i = 1, nrecv
+            CALL MPI_Get_count(recvstatus(i), mglet_mpi_real, recvmessagelen)
+            IF (recvmessagelen /= variants(slot)%recvmsgs(i)%messagelength) THEN
+                CALL errr(__FILE__, __LINE__)
+            END IF
+        END DO
+
+        CALL process_recvtasks(slot)
+        CALL MPI_Waitall(nsend, sendreqs, MPI_STATUSES_IGNORE)
+    END SUBROUTINE execute_variant
 
 
     SUBROUTINE init_conn_gpu()
@@ -424,61 +750,54 @@ CONTAINS
         ! none...
 
         ! Local variables
-        INTEGER(intk) :: nselfsend, nselfrecv
+        INTEGER(intk) :: nselfsend, nselfrecv, i
 
         IF (is_init) CALL errr(__FILE__, __LINE__)
 
         ! The maximum number of concurrent communications are the number
         ! of processes
-        ALLOCATE(recvidxlist(3, SIZE(recvconns, 2)), source=0_intk)
-        ALLOCATE(sendlist(numprocs), source=0_int32)
-        ALLOCATE(recvlist(numprocs), source=0_int32)
         ALLOCATE(sendreqs(numprocs))
         ALLOCATE(recvreqs(numprocs))
+        ALLOCATE(recvstatus(numprocs))
         nrecv = 0
         nsend = 0
 
-        ! Allocating the workpackage arrays
-        ! Always add 1 extra dummy task for error checking purposes
+        ! Slots for the layouts of requests. Pinned: three kinds of request
+        ! of the pressure solver per level (see prebuild_variants) plus the
+        ! outer iteration. MPI messages are only used on the host and do not
+        ! exceed isend/irecv.
+        npinned = 3 * (maxlevel - minlevel + 1) + 1
+        nslots = npinned + ndynamic
+        usecount = 0
+        ALLOCATE(variants(nslots))
+        DO i = 1, nslots
+            ALLOCATE(variants(i)%sendmsgs(isend+1))
+            ALLOCATE(variants(i)%recvmsgs(irecv+1))
+        END DO
 
-        ! 6 Variables may be exchanged per send/receive connection
-        ! Upper bound: 6*irecv+1 or 6*isend+1
-        maxsendtasks = 6 * isend + 1
-        maxrecvtasks = 6 * irecv + 1
-        ALLOCATE(sendtasks(maxsendtasks))
-        ALLOCATE(recvtasks(maxrecvtasks))
-        !$omp target enter data map(always, to: sendtasks, recvtasks)
-
-        ! One grid has up to 26 neighbors that may live on the same rank.
-        ! Data may be exchanged in forward and backward direction.
-        ! In total, up to 6 variables may be exchanged.
-        ! Upper bound: nmygrids*26*2*6+1 (that is a lot of combinations...)
-        ! Instead, count the number of selftasks upfront and take the upper
-        ! bound for 6 fields
+        ! The numbers of self sends and self receives must match
         CALL count_selftasks(nselfsend, nselfrecv)
-        maxselftasks = 6 * (nselfsend + nselfrecv) + 1
-        ALLOCATE(selftasks(maxselftasks))
-        !$omp target enter data map(always, to: selftasks)
 
-        ! MPI tasks are only used on the host and do not exceed isend/irecv+1
-        maxmpisendtasks = isend + 1
-        maxmpirecvtasks = irecv + 1
-        ALLOCATE(mpisendtasks(maxmpisendtasks))
-        ALLOCATE(mpirecvtasks(maxmpirecvtasks))
+        ! Describe all possible exchanges once
+        CALL build_boxes(nselfsend)
 
-        ! Allocate the workrecords array for all possible types of conn
-        ! dimension 1 = ilevel (including maxlevel+1 for "all levels")
-        ! dimension 2 = layers (1 or 2)
-        ! dimension 3 = argument combination (6 bits = 2^6-1 = 63)
-        ! dimension 4 = corners (0 or 1)
-        ! dimension 5 = normal (0 or 1)
-        ! dimension 6 = forward (-1, 0, 1)
-        ALLOCATE(workrecords(minlevel:maxlevel+1, 1:2, 1:63, 0:1, 0:1, -1:1))
+        ! Space for the active boxes of every slot. Every box can be active
+        ALLOCATE(sendact(MAX(nsendbox, 1), nslots))
+        ALLOCATE(recvact(MAX(nrecvbox, 1), nslots))
+        sendact(:, :)%ibox = 0
+        sendact(:, :)%off = 0
+        sendact(:, :)%fm = 0
+        recvact(:, :)%ibox = 0
+        recvact(:, :)%off = 0
+        recvact(:, :)%fm = 0
+
+        !$omp target enter data map(always, to: sendbox, recvbox, selfbox, &
+        !$omp&  cumself, sendact, recvact)
 
         is_init = .TRUE.
 
-        ! Recording relevant conn calls for later efficient reusage on device
-        CALL run_recording_pass()
+        ! Build the layouts that are kept for the whole run
+        CALL prebuild_variants()
     END SUBROUTINE init_conn_gpu
 
 
@@ -511,49 +830,6 @@ CONTAINS
     END SUBROUTINE count_selftasks
 
 
-    SUBROUTINE run_recording_pass()
-        ! Subroutine arguments
-        ! none...
-
-        ! Local variables
-        TYPE(field_t) :: pdummy, udummy, vdummy, wdummy
-        INTEGER(intk) :: ilevel
-
-        is_recording = .TRUE.
-
-        CALL pdummy%init("DUMMY")
-        CALL udummy%init("DUMMY", istag=1)
-        CALL vdummy%init("DUMMY", jstag=1)
-        CALL wdummy%init("DUMMY", kstag=1)
-
-        !$omp target enter data map(to: &
-        !$omp&  udummy%arr, vdummy%arr, wdummy%arr, pdummy%arr)
-
-        ! START -- This section defines the recored variants of conn_gpu ---
-
-        DO ilevel = minlevel, maxlevel
-            ! Inner pressuresolver iterations
-            CALL conn_gpu(ilevel, layers=1, s1=pdummy)
-            CALL conn_gpu(ilevel, layers=1, s1=pdummy, forward=-1)
-        END DO
-
-        ! Outer pressuresolver iterations
-        CALL conn_gpu(layers=1, s1=pdummy)
-
-        ! END -- This section defines the recored variants of conn_gpu ---
-
-        !$omp target exit data map(delete: &
-        !$omp&  udummy%arr, vdummy%arr, wdummy%arr, pdummy%arr)
-
-        CALL pdummy%finish()
-        CALL udummy%finish()
-        CALL vdummy%finish()
-        CALL wdummy%finish()
-
-        is_recording = .FALSE.
-    END SUBROUTINE run_recording_pass
-
-
     SUBROUTINE finish_conn_gpu()
         ! Subroutine arguments
         ! none...
@@ -563,349 +839,291 @@ CONTAINS
 
         IF (.NOT. is_init) CALL errr(__FILE__, __LINE__)
 
-        DEALLOCATE(recvidxlist)
-        DEALLOCATE(sendlist)
-        DEALLOCATE(recvlist)
+        !$omp target exit data map(delete: sendbox, recvbox, selfbox, &
+        !$omp&  cumself, sendact, recvact)
+
+        DEALLOCATE(sendact)
+        DEALLOCATE(recvact)
+        DEALLOCATE(sendbox)
+        DEALLOCATE(recvbox)
+        DEALLOCATE(selfbox)
+        DEALLOCATE(cumself)
+        DEALLOCATE(lvlfirst)
+        DEALLOCATE(lvllast)
+
+        DEALLOCATE(variants)
         DEALLOCATE(sendreqs)
         DEALLOCATE(recvreqs)
+        DEALLOCATE(recvstatus)
 
-        !$omp target exit data map(always, delete: sendtasks, recvtasks, &
-        !$omp& selftasks)
-        DEALLOCATE(sendtasks)
-        DEALLOCATE(recvtasks)
-        DEALLOCATE(selftasks)
-
-        DEALLOCATE(mpisendtasks)
-        DEALLOCATE(mpirecvtasks)
-
-        CALL purge_workrecords()
-        DEALLOCATE(workrecords)
+        nsendbox = 0
+        nrecvbox = 0
+        nselfbox = 0
+        npinned = 0
+        nslots = 0
 
         is_init = .FALSE.
     END SUBROUTINE finish_conn_gpu
 
 
-    SUBROUTINE purge_workrecords()
+    ! Describes all possible exchanges as boxes: one box per connection and
+    ! per number of layers (1 and 2). The order of the send and receive boxes
+    ! follows sendconns and recvconns, which keeps all boxes of a peer
+    ! together and in the same order on both sides of a connection. The self
+    ! boxes are sorted by layer, level and kind (face, edge, corner).
+    SUBROUTINE build_boxes(nselfconn)
         ! Subroutine arguments
-        ! none...
+        INTEGER(intk), INTENT(in) :: nselfconn
 
         ! Local variables
-        TYPE(work_t), POINTER :: wrptr(:)
-        INTEGER(intk) :: i
+        INTEGER(intk) :: i, nplane, isb, irb, ntmp, ilayer, ilvl, icls, ib
+        INTEGER(intk) :: pos
+        TYPE(selfbox_t), ALLOCATABLE :: tmp(:)
+        INTEGER(intk), ALLOCATABLE :: tlayer(:), tclass(:)
 
-        wrptr(1:SIZE(workrecords)) => workrecords
-
-        DO i = 1, SIZE(workrecords)
-            IF (.NOT. wrptr(i)%is_init) CYCLE
-
-            CALL unmap_work(wrptr(i))
-        END DO
-    END SUBROUTINE purge_workrecords
-
-
-    SUBROUTINE unmap_work(wptr)
-        ! Unmap the work package through a dummy argument of type work_t, i.e.
-        ! through the same access path that recording_pass uses for the
-        ! "target enter data"
-
-        ! Subroutine arguments
-        TYPE(work_t), INTENT(inout) :: wptr
-
-        !$omp target exit data map(delete: wptr%sendtasks, &
-        !$omp& wptr%recvtasks, wptr%selftasks)
-        DEALLOCATE(wptr%sendtasks)
-        DEALLOCATE(wptr%recvtasks)
-        DEALLOCATE(wptr%selftasks)
-        DEALLOCATE(wptr%mpisendtasks)
-        DEALLOCATE(wptr%mpirecvtasks)
-        wptr%is_init = .FALSE.
-    END SUBROUTINE unmap_work
-
-
-    ! Host routine for preparing the sendtasks, selftasks and mpisendtasks
-    ! Task parameters are gathered in arrays but tasks are not executed.
-    !
-    SUBROUTINE prepare_tasks_all(stasks, nstasks, &
-            etasks, netasks, mpistasks, nmpistasks, &
-            minconlvl, maxconlvl, nplane, vertices, &
-            normal, fwd, flag, nvars, v1, v2, v3, s1, s2, s3)
-
-        ! Subroutine arguments
-        TYPE(buffertask_t), INTENT(inout) :: stasks(maxsendtasks)
-        INTEGER(intk), INTENT(out) :: nstasks
-        TYPE(selftask_t), INTENT(inout) :: etasks(maxselftasks)
-        INTEGER(intk), INTENT(out) :: netasks
-        TYPE(mpitask_t), INTENT(inout) :: mpistasks(maxmpisendtasks)
-        INTEGER(intk), INTENT(out) :: nmpistasks
-
-        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
-        LOGICAL, INTENT(in) :: vertices, normal
-        INTEGER(intk), INTENT(in) :: fwd
-        CHARACTER(len=1), INTENT(in) :: flag
-        INTEGER(intk), INTENT(in) :: nvars
-        TYPE(field_t), OPTIONAL, INTENT(inout) :: v1, v2, v3, s1, s2, s3
-
-        ! Local variables
-        INTEGER(intk) :: i, iprocnbr, igrid, ifacerecv, facearea
-        INTEGER(intk) :: istask, ietask, impistasks
-        LOGICAL :: exchange, geometry
-        INTEGER(int32) :: sendcounter, messagelength
-
-        CALL profile_range_push("prepare_tasks_all")
-
-        geometry = .FALSE.
-
-        ! Pack all buffers and send data
-        sendcounter = 0
-        messagelength = 0
-        nsend = 0
-
-        ! Initializing the task counters to zero
-        istask = 0
-        ietask = 0
-        impistasks = 0
-
+        ! Count the boxes
+        nsendbox = 0
         DO i = 1, SIZE(sendconns, 2)
-
-            ! Just-in-time decision whether to exchange data or not
-            exchange = decide(i, sendconns, geometry, vertices, fwd, &
-                minconlvl, maxconlvl)
-            iprocnbr = sendconns(1, i)
-
-            ! Intra-rank communication with direct copy between local grids
-            IF (iprocnbr == myid .AND. exchange) THEN
-
-                ! >>> adding entries to selftasks (= "connect_self")
-                CALL prepare_selftasks(etasks, ietask, i, nplane, &
-                    normal, flag, v1, v2, v3, s1, s2, s3)
-                CYCLE
-
-            END IF
-
-            ! Message is send via MPI and tasks for buffer filling as added
-            IF (exchange) THEN
-
-                igrid = sendconns(3, i)
-                ifacerecv = sendconns(5, i)
-                facearea = face_area(igrid, ifacerecv, nplane, flag)
-
-                ! >>> adding entries to sendtasks (= "write_buffer")
-                CALL prepare_sendtasks(stasks, istask, i, messagelength, &
-                    sendcounter, nplane, normal, flag, nvars, v1, v2, v3, &
-                    s1, s2, s3)
-
-                messagelength = messagelength + nvars*facearea
-
-            END IF
-
-            ! Check if we need to record an MPI task
-            ! >>> adding entries to mpisendtasks (= "post_send")
-            IF (messagelength > 0) THEN
-                IF (i == SIZE(sendconns, 2)) THEN
-                    CALL add_mpi_task(mpistasks, impistasks, &
-                        iprocnbr, messagelength, sendcounter, "send")
-                ELSE IF (sendconns(1, i + 1) /= iprocnbr) THEN
-                    CALL add_mpi_task(mpistasks, impistasks, &
-                        iprocnbr, messagelength, sendcounter, "send")
-                END IF
-            END IF
-
+            IF (sendconns(1, i) /= myid) nsendbox = nsendbox + 2
         END DO
 
-        ! Set the output task counters
-        nstasks = istask
-        netasks = ietask
-        nmpistasks = impistasks
+        nrecvbox = 0
+        DO i = 1, SIZE(recvconns, 2)
+            IF (recvconns(2, i) /= myid) nrecvbox = nrecvbox + 2
+        END DO
 
-        ! Add a harmful dummy task at (ntasks+1) for checking
-        stasks(nstasks+1) = buffertask_t(-1, -1, -1, -1, -1, -1, -1, -1, -1)
-        etasks(netasks+1) = selftask_t(-1, -1, -1, -1, -1, -1, -1, -1, &
-            -1, -1, -1, -1, -1, -1, -1)
-        mpistasks(nmpistasks+1) = mpitask_t(-1, -1, -1)
+        nselfbox = 2 * nselfconn
 
-        CALL profile_range_pop()
-    END SUBROUTINE prepare_tasks_all
+        ALLOCATE(sendbox(MAX(nsendbox, 1)))
+        ALLOCATE(recvbox(MAX(nrecvbox, 1)))
+        ALLOCATE(selfbox(MAX(nselfbox, 1)))
+        ALLOCATE(cumself(0:MAX(nselfbox, 1)), source=0_intk)
+        ALLOCATE(lvlfirst(minlevel:maxlevel, 2), source=1_intk)
+        ALLOCATE(lvllast(minlevel:maxlevel, 2), source=0_intk)
+
+        ALLOCATE(tmp(MAX(nselfbox, 1)))
+        ALLOCATE(tlayer(MAX(nselfbox, 1)))
+        ALLOCATE(tclass(MAX(nselfbox, 1)))
+
+        ! Send boxes and self boxes (in connection order)
+        isb = 0
+        ntmp = 0
+        DO i = 1, SIZE(sendconns, 2)
+            DO nplane = 1, 2
+                IF (sendconns(1, i) == myid) THEN
+                    ntmp = ntmp + 1
+                    IF (ntmp > nselfbox) CALL errr(__FILE__, __LINE__)
+                    CALL make_selfbox(i, nplane, tmp(ntmp))
+                    tlayer(ntmp) = nplane
+                    tclass(ntmp) = face_class(sendconns(5, i))
+                ELSE
+                    isb = isb + 1
+                    CALL make_sendbox(i, nplane, sendbox(isb))
+                END IF
+            END DO
+        END DO
+        IF (isb /= nsendbox .OR. ntmp /= nselfbox) THEN
+            CALL errr(__FILE__, __LINE__)
+        END IF
+
+        ! Receive boxes (in connection order)
+        irb = 0
+        DO i = 1, SIZE(recvconns, 2)
+            IF (recvconns(2, i) == myid) CYCLE
+            DO nplane = 1, 2
+                irb = irb + 1
+                CALL make_recvbox(i, nplane, recvbox(irb))
+            END DO
+        END DO
+        IF (irb /= nrecvbox) CALL errr(__FILE__, __LINE__)
+
+        ! Sort the self boxes by layer, level and kind
+        pos = 0
+        DO ilayer = 1, 2
+            DO ilvl = minlevel, maxlevel
+                lvlfirst(ilvl, ilayer) = pos + 1
+                DO icls = 1, 3
+                    DO ib = 1, nselfbox
+                        IF (tlayer(ib) == ilayer .AND. tclass(ib) == icls &
+                                .AND. tmp(ib)%ilevel == ilvl) THEN
+                            pos = pos + 1
+                            selfbox(pos) = tmp(ib)
+                            IF (tmp(ib)%area &
+                                    > HUGE(0_intk) - cumself(pos-1)) THEN
+                                CALL errr(__FILE__, __LINE__)
+                            END IF
+                            cumself(pos) = cumself(pos-1) + tmp(ib)%area
+                        END IF
+                    END DO
+                END DO
+                lvllast(ilvl, ilayer) = pos
+            END DO
+        END DO
+        IF (pos /= nselfbox) CALL errr(__FILE__, __LINE__)
+
+        DEALLOCATE(tmp)
+        DEALLOCATE(tlayer)
+        DEALLOCATE(tclass)
+    END SUBROUTINE build_boxes
 
 
-    SUBROUTINE prepare_sendtasks(stasks, istask, sendid, messagelength, &
-            sendcounter, nplane, normal, flag, nvars, v1, v2, v3, s1, s2, s3)
+    ! Kind of a face number: 1 = face, 2 = edge, 3 = corner
+    PURE FUNCTION face_class(iface) RESULT(icls)
+        INTEGER(intk), INTENT(in) :: iface
+        INTEGER(intk) :: icls
 
+        IF (iface <= 6) THEN
+            icls = 1
+        ELSE IF (iface <= 18) THEN
+            icls = 2
+        ELSE
+            icls = 3
+        END IF
+    END FUNCTION face_class
+
+
+    ! Mask of a box, derived from the face of the receiving grid. Everything
+    ! that decide() and the exU/exV/exW/exp1 rules test is a property of the
+    ! connection and ends up in this mask.
+    PURE FUNCTION box_mask(ifacerecv, nplane) RESULT(mask)
+        INTEGER(intk), INTENT(in) :: ifacerecv, nplane
+        INTEGER(int32) :: mask
+
+        mask = 0
+
+        ! Scalars are carried by all faces
+        mask = IBSET(mask, 3)
+        mask = IBSET(mask, 4)
+        mask = IBSET(mask, 5)
+
+        ! The velocity component normal to the face (used with normal=.TRUE.)
+        IF (ifacerecv <= 2) THEN
+            mask = IBSET(mask, 0)
+        ELSE IF (ifacerecv <= 4) THEN
+            mask = IBSET(mask, 1)
+        ELSE IF (ifacerecv <= 6) THEN
+            mask = IBSET(mask, 2)
+        ELSE
+            ! normal is never combined with corners
+            mask = IOR(mask, 7_int32)
+        END IF
+
+        IF (ifacerecv <= 6) THEN
+            IF (MOD(ifacerecv, 2_intk) == 0) THEN
+                mask = IBSET(mask, bit_even)
+            ELSE
+                mask = IBSET(mask, bit_odd)
+            END IF
+        ELSE IF (ifacerecv <= 18) THEN
+            mask = IBSET(mask, bit_edge)
+        ELSE
+            mask = IBSET(mask, bit_corner)
+        END IF
+
+        IF (nplane == 1) THEN
+            mask = IBSET(mask, bit_layer1)
+        ELSE
+            mask = IBSET(mask, bit_layer2)
+        END IF
+    END FUNCTION box_mask
+
+
+    ! Region of the sending grid that is packed for a connection of sendconns
+    SUBROUTINE make_sendbox(isendconn, nplane, box)
         ! Subroutine arguments
-        TYPE(buffertask_t), INTENT(inout) :: stasks(maxsendtasks)
-        INTEGER(intk), INTENT(inout) :: istask
-        INTEGER(intk), INTENT(in) :: sendid
-        INTEGER(intk), INTENT(inout) :: messagelength
-        INTEGER(intk), INTENT(inout) :: sendcounter
-        INTEGER(intk), INTENT(in) :: nplane
-        LOGICAL, INTENT(in) :: normal
-        CHARACTER(len=1), INTENT(in) :: flag
-        INTEGER(intk), INTENT(in) :: nvars
-        TYPE(field_t), OPTIONAL, INTENT(inout) :: v1, v2, v3, s1, s2, s3
+        INTEGER(intk), INTENT(in) :: isendconn, nplane
+        TYPE(xbox_t), INTENT(out) :: box
 
-        ! Indices of start- and stop of iteration over boundary face
+        ! Local variables
+        INTEGER(intk) :: igrid, igrid_d, ifacerecv, ifacesend
         INTEGER(intk) :: istart, istop, jstart, jstop, kstart, kstop
 
-        ! Grid to send from
-        ! Must be intk because it intreface with MGLET
-        INTEGER(intk) :: igrid, ifacerecv, ifacesend, fieldid
+        igrid_d = sendconns(3, isendconn)
+        igrid = sendconns(4, isendconn)
+        ifacerecv = sendconns(5, isendconn)
+        ifacesend = sendconns(6, isendconn)
 
-        ! Message sizes
-        ! Must be int32 because it iterface with MPI
-        INTEGER(int32) :: thismessagelength, facearea
-        INTEGER(int32) :: icount, offset
-
-        ! Flags to indicate exchange of U, V, W
-        LOGICAL :: exU, exV, exW, exp1
-
-        ! Set variables from send table
-        igrid = sendconns(4, sendid)
-        ifacerecv = sendconns(5, sendid)
-        ifacesend = sendconns(6, sendid)
-
-        ! Get start- and stop indices of grid
         CALL start_and_stop(igrid, facenbr(ifacerecv), istart, istop, &
-            jstart, jstop, kstart, kstop, nplane, flag, nghost=1)
-
+            jstart, jstop, kstart, kstop, nplane, " ", nghost=1)
         CALL corr_start_stop(igrid, ifacesend, ifacerecv, &
-            istart, istop, jstart, jstop, kstart, kstop, nplane, flag)
+            istart, istop, jstart, jstop, kstart, kstop, nplane, " ")
 
-        facearea = (istop-istart+1)*(jstop-jstart+1)*(kstop-kstart+1)
-        thismessagelength = nvars*facearea
+        box%igrid = igrid
+        box%istart = istart
+        box%istop = istop
+        box%jstart = jstart
+        box%jstop = jstop
+        box%kstart = kstart
+        box%kstop = kstop
+        box%area = (istop-istart+1)*(jstop-jstart+1)*(kstop-kstart+1)
+        box%ilevel = level(igrid_d)
+        box%peer = sendconns(1, isendconn)
+        box%mask = box_mask(ifacerecv, nplane)
 
-        ! Check that buffer does not overflow
-        IF (sendcounter + messagelength + thismessagelength &
-                > SIZE(sendbuf)) THEN
+        ! The message must have the size that the receiver expects
+        IF (box%area /= face_area(igrid_d, ifacerecv, nplane, " ")) THEN
             CALL errr(__FILE__, __LINE__)
         END IF
-
-        ! Reset message size counter
-        offset = sendcounter + messagelength
-        icount = offset
-
-        ! Fill buffers
-        IF (flag == 'W') THEN
-            exU = (ifacerecv == 1)
-        ELSE
-            exU = (normal .AND. ifacerecv < 3) .OR. (.NOT. normal)
-        END IF
-        IF (PRESENT(v1) .AND. exU) THEN
-            fieldid = 1   ! (for v1)
-            istask = istask + 1
-            CALL add_single_task(stasks(istask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (flag == 'W') THEN
-            exV = (ifacerecv == 3)
-        ELSE
-            exV = (normal .AND. (ifacerecv > 2 .AND. ifacerecv < 5)) .OR. &
-                (.NOT. normal)
-        END IF
-        IF (PRESENT(v2) .AND. exV) THEN
-            fieldid = 2   ! (for v2)
-            istask = istask + 1
-            CALL add_single_task(stasks(istask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (flag == 'W') THEN
-            exW = (ifacerecv == 5)
-        ELSE
-            exW = (normal .AND. ifacerecv > 4) .OR. (.NOT. normal)
-        END IF
-        IF (PRESENT(v3) .AND. exW) THEN
-            fieldid = 3   ! (for v3)
-            istask = istask + 1
-            CALL add_single_task(stasks(istask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (flag == 'W') THEN
-            exp1 = (ifacerecv == 2) .OR. (ifacerecv == 4) .OR. &
-                (ifacerecv == 6)
-        ELSE
-            exp1 = .TRUE.
-        END IF
-        IF (PRESENT(s1) .AND. exp1) THEN
-            fieldid = 4   ! (for s1)
-            istask = istask + 1
-            CALL add_single_task(stasks(istask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (PRESENT(s2)) THEN
-            fieldid = 5   ! (for s2)
-            istask = istask + 1
-            CALL add_single_task(stasks(istask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (PRESENT(s3)) THEN
-            fieldid = 6   ! (for s3)
-            istask = istask + 1
-            CALL add_single_task(stasks(istask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        ! Check that message length was calculated correctly
-        IF (thismessagelength /= (icount - offset)) THEN
-            write(*, *) "thismessagelength:", thismessagelength, &
-                "icount:", icount
-            CALL errr(__FILE__, __LINE__)
-        END IF
-
-    END SUBROUTINE prepare_sendtasks
+    END SUBROUTINE make_sendbox
 
 
-    ! Routine to prepare the workpackage for intra-rank self connect
-    !
-    SUBROUTINE prepare_selftasks(etasks, ietask, sendid, nplane, &
-            normal, flag, v1, v2, v3, s1, s2, s3)
-
+    ! Region of the receiving grid that is unpacked for a connection of
+    ! recvconns
+    SUBROUTINE make_recvbox(irecvconn, nplane, box)
         ! Subroutine arguments
-        TYPE(selftask_t), INTENT(inout) :: etasks(maxselftasks)
-        INTEGER(intk), INTENT(inout) :: ietask
-        INTEGER(int32), INTENT(in) :: sendid
-        INTEGER(int32), INTENT(in) :: nplane
-        LOGICAL, INTENT(in) :: normal
-        CHARACTER(len=1), INTENT(in) :: flag
-        TYPE(field_t), INTENT(inout), OPTIONAL :: v1, v2, v3, s1, s2, s3
+        INTEGER(intk), INTENT(in) :: irecvconn, nplane
+        TYPE(xbox_t), INTENT(out) :: box
 
-        ! Indices of start- and stop of iteration over boundary face
-        ! Source face
+        ! Local variables
+        INTEGER(intk) :: igrid, ifacerecv
         INTEGER(intk) :: istart, istop, jstart, jstop, kstart, kstop
 
-        ! Indices of start- and stop of iteration over boundary face
-        ! Destination face
+        igrid = recvconns(3, irecvconn)
+        ifacerecv = recvconns(5, irecvconn)
+
+        CALL start_and_stop(igrid, ifacerecv, istart, istop, &
+            jstart, jstop, kstart, kstop, nplane, " ")
+
+        box%igrid = igrid
+        box%istart = istart
+        box%istop = istop
+        box%jstart = jstart
+        box%jstop = jstop
+        box%kstart = kstart
+        box%kstop = kstop
+        box%area = (istop-istart+1)*(jstop-jstart+1)*(kstop-kstart+1)
+        box%ilevel = level(igrid)
+        box%peer = recvconns(2, irecvconn)
+        box%mask = box_mask(ifacerecv, nplane)
+    END SUBROUTINE make_recvbox
+
+
+    ! Copy between two grids of this rank for a connection of sendconns
+    SUBROUTINE make_selfbox(isendconn, nplane, box)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: isendconn, nplane
+        TYPE(selfbox_t), INTENT(out) :: box
+
+        ! Local variables
+        INTEGER(intk) :: igrid, igrid_d, ifacerecv, ifacesend
+        INTEGER(intk) :: istart, istop, jstart, jstop, kstart, kstop
         INTEGER(intk) :: istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d
+        INTEGER(intk) :: source_size, dest_size, ii
 
-        ! Grid to send from
-        ! Must be intk because it intreface with MGLET
-        INTEGER(intk) :: igrid, igrid_d, ifacerecv, ifacesend, fieldid
+        igrid_d = sendconns(3, isendconn)
+        igrid = sendconns(4, isendconn)
+        ifacerecv = sendconns(5, isendconn)
+        ifacesend = sendconns(6, isendconn)
 
-        ! Message sizes
-        ! Must be int32 because it iterface with MPI
-        INTEGER(int32) :: dest_size, source_size
-
-        ! Flags to indicate exchange of U, V, W
-        LOGICAL :: exU, exV, exW, exp1
-
-        ! Set variables from send table
-        igrid_d = sendconns(3, sendid)
-        igrid = sendconns(4, sendid)
-        ifacerecv = sendconns(5, sendid)
-        ifacesend = sendconns(6, sendid)
-
-        ! Get start- and stop indices of source grid
-        CALL start_and_stop(igrid, facenbr(ifacerecv), &
-            istart, istop, jstart, jstop, kstart, kstop, nplane, flag, nghost=1)
+        ! Source region
+        CALL start_and_stop(igrid, facenbr(ifacerecv), istart, istop, &
+            jstart, jstop, kstart, kstop, nplane, " ", nghost=1)
         CALL corr_start_stop(igrid, ifacesend, ifacerecv, &
-            istart, istop, jstart, jstop, kstart, kstop, nplane, flag)
+            istart, istop, jstart, jstop, kstart, kstop, nplane, " ")
 
-        ! Get start- and stop indices of destination grid
-        CALL start_and_stop(igrid_d, ifacerecv, &
-            istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d, &
-            nplane, flag)
+        ! Destination region
+        CALL start_and_stop(igrid_d, ifacerecv, istart_d, istop_d, &
+            jstart_d, jstop_d, kstart_d, kstop_d, nplane, " ")
 
         ! Sanity check of message length
         source_size = (istop-istart+1)*(jstop-jstart+1)*(kstop-kstart+1)
@@ -915,757 +1133,239 @@ CONTAINS
             CALL errr(__FILE__, __LINE__)
         END IF
 
-        IF (flag == 'W') THEN
-            exU = (ifacerecv == 1)
-        ELSE
-            exU = (normal .AND. ifacerecv < 3) .OR. (.NOT. normal)
-        END IF
-        IF (PRESENT(v1) .AND. exU) THEN
-            fieldid = 1   ! (for v1)
-            ietask = ietask + 1
-            CALL add_self_task(etasks(ietask), fieldid, igrid, &
-                igrid_d, istart, istop, jstart, jstop, kstart, kstop, &
-                istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        END IF
-
-        IF (flag == 'W') THEN
-            exV = (ifacerecv == 3)
-        ELSE
-            exV = (normal .AND. (ifacerecv > 2 .AND. ifacerecv < 5)) .OR. &
-                (.NOT. normal)
-        END IF
-        IF (PRESENT(v2) .AND. exV) THEN
-            fieldid = 2   ! (for v2)
-            ietask = ietask + 1
-            CALL add_self_task(etasks(ietask), fieldid, igrid, &
-                igrid_d, istart, istop, jstart, jstop, kstart, kstop, &
-                istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        END IF
-
-        IF (flag == 'W') THEN
-            exW = (ifacerecv == 5)
-        ELSE
-            exW = (normal .AND. ifacerecv > 4) .OR. (.NOT. normal)
-        END IF
-        IF (PRESENT(v3) .AND. exW) THEN
-            fieldid = 3   ! (for v3)
-            ietask = ietask + 1
-            CALL add_self_task(etasks(ietask), fieldid, igrid, &
-                igrid_d, istart, istop, jstart, jstop, kstart, kstop, &
-                istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        END IF
-
-        IF (flag == 'W') THEN
-            exp1 = (ifacerecv == 2) .OR. (ifacerecv == 4) .OR. &
-                (ifacerecv == 6)
-        ELSE
-            exp1 = .TRUE.
-        END IF
-        IF (PRESENT(s1) .AND. exp1) THEN
-            fieldid = 4   ! (for s1)
-            ietask = ietask + 1
-            CALL add_self_task(etasks(ietask), fieldid, igrid, &
-                igrid_d, istart, istop, jstart, jstop, kstart, kstop, &
-                istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        END IF
-
-        IF (PRESENT(s2)) THEN
-            fieldid = 5   ! (for s2)
-            ietask = ietask + 1
-            CALL add_self_task(etasks(ietask), fieldid, igrid, &
-                igrid_d, istart, istop, jstart, jstop, kstart, kstop, &
-                istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        END IF
-
-        IF (PRESENT(s3)) THEN
-            fieldid = 6   ! (for s3)
-            ietask = ietask + 1
-            CALL add_self_task(etasks(ietask), fieldid, igrid, &
-                igrid_d, istart, istop, jstart, jstop, kstart, kstop, &
-                istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        END IF
-    END SUBROUTINE prepare_selftasks
+        box%igrid = igrid
+        box%igrid_d = igrid_d
+        CALL get_ip3(box%ip3, igrid)
+        CALL get_ip3(box%ip3_d, igrid_d)
+        CALL get_mgdims(box%kk, box%jj, ii, igrid)
+        CALL get_mgdims(box%kk_d, box%jj_d, ii, igrid_d)
+        box%istart_d = istart_d
+        box%jstart_d = jstart_d
+        box%kstart_d = kstart_d
+        box%nj = jstop_d - jstart_d + 1
+        box%nk = kstop_d - kstart_d + 1
+        box%ioff = istart - istart_d
+        box%joff = jstart - jstart_d
+        box%koff = kstart - kstart_d
+        box%area = dest_size
+        box%ilevel = level(igrid_d)
+        box%mask = box_mask(ifacerecv, nplane)
+    END SUBROUTINE make_selfbox
 
 
-    ! Store the paremters for a single non-blocking MPI send call
-    !
-    SUBROUTINE add_mpi_task(mpitasks, impitask, iprocnbr, &
-        messagelength, counter, type)
-
+    ! Pack the send buffer. One thread per value of the buffer: the buffer
+    ! is dense, so the thread index is the position in the buffer.
+    SUBROUTINE process_sendtasks(slot)
         ! Subroutine arguments
-        TYPE(mpitask_t), INTENT(inout) :: mpitasks(*)
-        INTEGER(intk), INTENT(inout) :: impitask
-        INTEGER(intk), INTENT(in) :: iprocnbr
-        INTEGER(intk), INTENT(inout) :: messagelength
-        INTEGER(intk), INTENT(inout) :: counter
-        CHARACTER(len=4), INTENT(in) :: type
-
-        ! Local variables
-        ! none...
-
-        IF (type == 'send') THEN
-            nsend = nsend + 1
-            sendlist(nsend) = iprocnbr
-        ELSE IF (type == 'recv') THEN
-            nrecv = nrecv + 1
-            recvlist(nrecv) = iprocnbr
-        ELSE
-            CALL errr(__FILE__, __LINE__)
-        END IF
-
-        ! Add the MPI send task to the mpitasks array
-        impitask = impitask + 1
-
-        mpitasks(impitask)%iprocnbr = iprocnbr
-        mpitasks(impitask)%messagelength = messagelength
-        mpitasks(impitask)%counter = counter
-
-        counter = counter + messagelength
-        messagelength = 0
-
-    END SUBROUTINE add_mpi_task
-
-
-    ! Routine to prepare all workpackages for processing the receive buffer
-    !
-    SUBROUTINE prepare_recvtasks_all(rtasks, nrtasks, nplane, normal, &
-            flag, v1, v2, v3, s1, s2, s3)
-
-        ! Subroutine arguments
-        TYPE(buffertask_t), INTENT(inout) :: rtasks(maxrecvtasks)
-        INTEGER(intk), INTENT(out) :: nrtasks
-        INTEGER(int32), INTENT(in) :: nplane
-        LOGICAL, INTENT(in) :: normal
-        CHARACTER(len=1), INTENT(in) :: flag
-        TYPE(field_t), OPTIONAL, INTENT(inout) :: &
-            v1, v2, v3, s1, s2, s3
-
-        ! Local variables
-        INTEGER(int32) :: idx, i
-        TYPE(MPI_Status) :: recvstatus
-        INTEGER(int32) :: recvmessagelen
-        INTEGER(int32) :: unpacklen
-        INTEGER(intk) :: irtask
-
-        CALL profile_range_push("prepare_recvtasks_all")
-
-        irtask = 0
-
-        DO WHILE (.TRUE.)
-            IF (nrecv == 0) EXIT
-
-            ! Get index of an already arrived message
-            CALL MPI_Waitany(nrecv, recvreqs, idx, recvstatus)
-
-            IF (idx /= MPI_UNDEFINED) THEN
-                CALL MPI_Get_count(recvstatus, mglet_mpi_real, &
-                    recvmessagelen)
-
-                unpacklen = 0
-                DO i = 1, SIZE(recvidxlist, 2)
-                    IF (recvidxlist(1, i) == recvlist(idx) &
-                            .AND. recvidxlist(2, i) > 0) THEN
-
-                        ! >>> adding entries to recvtasks ("read_buffer")
-                        CALL prepare_recvtasks(rtasks, irtask, &
-                            i, nplane, normal, flag, v1, v2, v3, s1, s2, s3)
-
-                        unpacklen = unpacklen + recvidxlist(2, i)
-                    END IF
-                END DO
-
-                ! Security check -- not possible before message arrival
-                IF (recvmessagelen /= unpacklen) THEN
-                    CALL errr(__FILE__, __LINE__)
-                END IF
-            ELSE
-                EXIT
-            END IF
-        END DO
-
-        ! Enfore the completion of all send requests
-        CALL MPI_Waitall(nsend, sendreqs, MPI_STATUSES_IGNORE)
-
-        ! Setting the number of recvtasks to the actual number of tasks
-        nrtasks = irtask
-
-        ! Add a harmful dummy task at (ntasks+1) to detect execution overshoot
-        rtasks(nrtasks+1) = buffertask_t(-1, -1, -1, -1, -1, -1, -1, -1, -1)
-
-        CALL profile_range_pop()
-    END SUBROUTINE prepare_recvtasks_all
-
-
-    ! Routine to prepare a workpackage for reading received values from buffer
-    !
-    SUBROUTINE prepare_recvtasks(rtasks, irtask, recvid, nplane, &
-            normal, flag, v1, v2, v3, s1, s2, s3)
-
-        ! Subroutine arguments
-        TYPE(buffertask_t), INTENT(inout) :: rtasks(maxrecvtasks)
-        INTEGER(intk), INTENT(inout) :: irtask
-        INTEGER(intk), INTENT(in) :: recvid
-        INTEGER(int32), INTENT(in) :: nplane
-        LOGICAL, INTENT(in) :: normal
-        CHARACTER(len=1), INTENT(in) :: flag
-        TYPE(field_t), OPTIONAL, INTENT(inout) :: v1, v2, v3, s1, s2, s3
-
-        ! Indices of start- and stop of iteration over boundary face
-        INTEGER(intk) :: istart, istop, jstart, jstop, kstart, kstop
-
-        ! Grid to send from
-        ! Must be intk because it intreface with MGLET
-        INTEGER(intk) :: igrid, ifacerecv, fieldid
-
-        ! Message sizes
-        ! Must be int32 because it iterface with MPI
-        INTEGER(int32) :: offset, icount
-
-        ! Flags to indicate exchange of U, V, W
-        LOGICAL :: exU, exV, exW, exp1
-
-
-        ! Array for the workpackage:
-        ! -> wp(10, SIZE(recvconns, 2))
-
-        ! Set variables from send table
-        igrid = recvconns(3, recvid)
-        ifacerecv = recvconns(5, recvid)
-
-        ! ioperation = 0
-
-        ! Get start- and stop indices of grid
-        CALL start_and_stop(igrid, ifacerecv, &
-            istart, istop, jstart, jstop, kstart, kstop, nplane, flag)
-
-        ! Zeroise message size counter
-        offset = recvidxlist(3, recvid)
-        icount = offset
-
-        IF (flag == 'W') THEN
-            exU = (ifacerecv == 1)
-        ELSE
-            exU = (normal .AND. ifacerecv < 3) .OR. (.NOT. normal)
-        END IF
-        IF (PRESENT(v1) .AND. exU) THEN
-            irtask = irtask + 1
-            fieldid = 1   ! (for v1)
-            CALL add_single_task(rtasks(irtask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (flag == 'W') THEN
-            exV = (ifacerecv == 3)
-        ELSE
-            exV = (normal .AND. (ifacerecv > 2 .AND. ifacerecv < 5)) .OR. &
-                (.NOT. normal)
-        END IF
-        IF (PRESENT(v2) .AND. exV) THEN
-            irtask = irtask + 1
-            fieldid = 2   ! (for v2)
-            CALL add_single_task(rtasks(irtask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (flag == 'W') THEN
-            exW = (ifacerecv == 5)
-        ELSE
-            exW = (normal .AND. ifacerecv > 4) .OR. (.NOT. normal)
-        END IF
-        IF (PRESENT(v3) .AND. exW) THEN
-            irtask = irtask + 1
-            fieldid = 3   ! (for v3)
-            CALL add_single_task(rtasks(irtask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (flag == 'W') THEN
-            exp1 = (ifacerecv == 2) .OR. (ifacerecv == 4) .OR. &
-                (ifacerecv == 6)
-        ELSE
-            exp1 = .TRUE.
-        END IF
-        IF (PRESENT(s1) .AND. exp1) THEN
-            irtask = irtask + 1
-            fieldid = 4   ! (for s1)
-            CALL add_single_task(rtasks(irtask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (PRESENT(s2)) THEN
-            irtask = irtask + 1
-            fieldid = 5   ! (for s2)
-            CALL add_single_task(rtasks(irtask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        IF (PRESENT(s3)) THEN
-            irtask = irtask + 1
-            fieldid = 6   ! (for s3)
-            CALL add_single_task(rtasks(irtask), fieldid, icount, &
-                igrid, istart, istop, jstart, jstop, kstart, kstop)
-        END IF
-
-        ! Check that message length is calculated correctly
-        IF ((icount - offset) /= recvidxlist(2, recvid)) THEN
-            WRITE(*, *) "icount:", icount, &
-                "recvidxlist(2, recvid):", recvidxlist(2, recvid)
-            CALL errr(__FILE__, __LINE__)
-        END IF
-
-    END SUBROUTINE prepare_recvtasks
-
-
-
-
-    ! Core routine to add a single self-copy task to the workpackage
-    !
-    PURE SUBROUTINE add_self_task(selftask, fieldid, igrid, igrid_d, &
-            istart, istop, jstart, jstop, kstart, kstop, istart_d, &
-            istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-
-        ! Subroutine arguments
-        TYPE(selftask_t), INTENT(inout) :: selftask
-        INTEGER(intk), INTENT(in) :: fieldid, igrid, igrid_d, istart, istop, &
-            jstart, jstop, kstart, kstop, istart_d, istop_d, jstart_d, &
-            jstop_d, kstart_d, kstop_d
-
-        ! Filling the task
-        selftask%fieldid = fieldid
-        selftask%igrid = igrid
-        selftask%igrid_d = igrid_d
-        ! for the source grid (igrid) = for packing
-        selftask%istart = istart
-        selftask%istop = istop
-        selftask%jstart = jstart
-        selftask%jstop = jstop
-        selftask%kstart = kstart
-        selftask%kstop = kstop
-        ! for the destination grid (igrid_d) = for unpacking
-        selftask%istart_d = istart_d
-        selftask%istop_d = istop_d
-        selftask%jstart_d = jstart_d
-        selftask%jstop_d = jstop_d
-        selftask%kstart_d = kstart_d
-        selftask%kstop_d = kstop_d
-
-    END SUBROUTINE add_self_task
-
-
-    ! Core routine to add a single buffer-related task to the workpackage
-    !
-    PURE SUBROUTINE add_single_task(task, fieldid, icount, igrid, &
-            istart, istop, jstart, jstop, kstart, kstop)
-
-        ! Subroutine arguments
-        TYPE(buffertask_t), INTENT(out) :: task
-        INTEGER(intk), INTENT(in) :: fieldid
-        INTEGER(intk), INTENT(inout) :: icount
-        INTEGER(intk), INTENT(in) :: igrid, istart, istop, jstart, jstop, &
-            kstart, kstop
-
-        ! Local variables
-        INTEGER(intk) :: tasksize
-
-        ! Filling the task
-        task%fieldid = fieldid
-        task%icount = icount
-        task%igrid = igrid
-        task%istart = istart
-        task%istop = istop
-        task%jstart = jstart
-        task%jstop = jstop
-        task%kstart = kstart
-        task%kstop = kstop
-
-        ! Increment the icount by the number of elements in the task
-        tasksize = (istop-istart+1)*(jstop-jstart+1)*(kstop-kstart+1)
-        icount = icount + tasksize
-
-    END SUBROUTINE add_single_task
-
-
-
-
-    ! Now the routines with offloaded kernels
-
-    ! Routine with offloaded kernel to process all sendtasks on the device
-    !
-    SUBROUTINE process_sendtasks(nstasks, stasks)
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: nstasks
-        TYPE(buffertask_t), INTENT(in) :: stasks(nstasks)
-
-        ! Local variables
-        ! none...
-
-        IF (nstasks == 0) THEN
-            RETURN
-        END IF
-
-        CALL profile_range_push("process_sendtasks")
-
-        CALL process_sendtasks_impl(nstasks, stasks, f1%arr, f2%arr, &
-            f3%arr, f4%arr, f5%arr, f6%arr)
-
-        CALL profile_range_pop()
-    END SUBROUTINE process_sendtasks
-
-
-    SUBROUTINE process_sendtasks_impl(nstasks, stasks, a1, a2, a3, a4, a5, a6)
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: nstasks
-        TYPE(buffertask_t), INTENT(in) :: stasks(nstasks)
-        REAL(realk), INTENT(in) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
-
-        ! Local variables
-        INTEGER(intk) :: itask, fieldid, icount, igrid, istart, istop, &
-            jstart, jstop, kstart, kstop, ii, jj, kk, ip3
-
-        !$omp target teams distribute private(itask, fieldid, icount, &
-        !$omp&  igrid, istart, istop, jstart, jstop, kstart, kstop, &
-        !$omp&  ii, jj, kk, ip3)
-        DO itask = 1, nstasks
-
-            ! Set variables from sendtasks workpackage
-            fieldid = stasks(itask)%fieldid
-            icount = stasks(itask)%icount
-            igrid = stasks(itask)%igrid
-            istart = stasks(itask)%istart
-            istop = stasks(itask)%istop
-            jstart = stasks(itask)%jstart
-            jstop = stasks(itask)%jstop
-            kstart = stasks(itask)%kstart
-            kstop = stasks(itask)%kstop
-
-            ! The following replaces "read_single_buffer"
-            CALL get_ip3(ip3, igrid)
-            CALL get_mgdims(kk, jj, ii, igrid)
-
-            !$omp parallel
-            ! Assign the correct field pointer based on ifield
-            SELECT CASE (fieldid)
-            CASE (1)
-                CALL arr_to_buf(kk, jj, ii, a1(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (2)
-                CALL arr_to_buf(kk, jj, ii, a2(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (3)
-                CALL arr_to_buf(kk, jj, ii, a3(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (4)
-                CALL arr_to_buf(kk, jj, ii, a4(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (5)
-                CALL arr_to_buf(kk, jj, ii, a5(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (6)
-                CALL arr_to_buf(kk, jj, ii, a6(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE DEFAULT
-                CALL errr_kernel(__FILE__, __LINE__)
-            END SELECT
-            !$omp end parallel
-        END DO
-        !$omp end target teams distribute
-    END SUBROUTINE process_sendtasks_impl
-
-
-    SUBROUTINE arr_to_buf(kk, jj, ii, arr, istart, istop, &
-        jstart, jstop, kstart, kstop, icount)
-        !$omp declare target
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: kk, jj, ii
-        REAL(realk), INTENT(in) :: arr(kk, jj, ii)
-        INTEGER(intk), INTENT(in) :: istart, istop, jstart, jstop, kstart, &
-            kstop, icount
-        ! Local variables
-        INTEGER(intk) :: i, j, k, idx_b, kkl, jjl
-
-        kkl = kstop - kstart + 1
-        jjl = jstop - jstart + 1
-
-        !$omp do collapse(3) private(i, j, k, idx_b)
-        DO i = istart, istop
-            DO j = jstart, jstop
-                DO k = kstart, kstop
-                    idx_b = 1 + (k-kstart) + (j-jstart)*kkl + &
-                        (i-istart)*jjl*kkl + icount
-                    sendbuf(idx_b) = arr(k, j, i)
-                END DO
-            END DO
-        END DO
-        !$omp end do
-    END SUBROUTINE arr_to_buf
-
-
-    ! Routine with offloaded kernel to process all receive tasks on the device
-    !
-    SUBROUTINE process_recvtasks(nrtasks, rtasks)
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: nrtasks
-        TYPE(buffertask_t), INTENT(in) :: rtasks(nrtasks)
-
-        ! Local variables
-        ! none...
-
-        IF (nrtasks == 0) THEN
-            RETURN
-        END IF
-
-        CALL profile_range_push("process_recvtasks")
-
-        CALL process_recvtasks_impl(nrtasks, rtasks, f1%arr, f2%arr, &
-            f3%arr, f4%arr, f5%arr, f6%arr)
-
-        CALL profile_range_pop()
-    END SUBROUTINE process_recvtasks
-
-
-    SUBROUTINE process_recvtasks_impl(nrtasks, rtasks, a1, a2, a3, a4, a5, a6)
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: nrtasks
-        TYPE(buffertask_t), INTENT(in) :: rtasks(nrtasks)
-        REAL(realk), INTENT(inout) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
-
-        ! Local variables
-        INTEGER(intk) :: itask, fieldid, icount, igrid, istart, istop, &
-            jstart, jstop, kstart, kstop, ii, jj, kk, ip3
-
-        !$omp target teams distribute private(itask, fieldid, icount, &
-        !$omp&  igrid, istart, istop, jstart, jstop, kstart, kstop, &
-        !$omp&  ii, jj, kk, ip3)
-        DO itask = 1, nrtasks
-
-            ! Set variables from recvtasks workpackage
-            fieldid = rtasks(itask)%fieldid
-            icount  = rtasks(itask)%icount
-            igrid   = rtasks(itask)%igrid
-            istart  = rtasks(itask)%istart
-            istop   = rtasks(itask)%istop
-            jstart  = rtasks(itask)%jstart
-            jstop   = rtasks(itask)%jstop
-            kstart  = rtasks(itask)%kstart
-            kstop   = rtasks(itask)%kstop
-
-            ! The following replaces "read_single_buffer"
-            CALL get_ip3(ip3, igrid)
-            CALL get_mgdims(kk, jj, ii, igrid)
-
-            !$omp parallel
-            ! Assign the correct field pointer
-            SELECT CASE (fieldid)
-            CASE (1)
-                CALL buf_to_arr(kk, jj, ii, a1(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (2)
-                CALL buf_to_arr(kk, jj, ii, a2(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (3)
-                CALL buf_to_arr(kk, jj, ii, a3(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (4)
-                CALL buf_to_arr(kk, jj, ii, a4(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (5)
-                CALL buf_to_arr(kk, jj, ii, a5(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE (6)
-                CALL buf_to_arr(kk, jj, ii, a6(ip3), istart, istop, &
-                    jstart, jstop, kstart, kstop, icount)
-            CASE DEFAULT
-                CALL errr_kernel(__FILE__, __LINE__)
-            END SELECT
-            !$omp end parallel
-        END DO
-        !$omp end target teams distribute
-    END SUBROUTINE process_recvtasks_impl
-
-
-    SUBROUTINE buf_to_arr(kk, jj, ii, arr, istart, istop, &
-        jstart, jstop, kstart, kstop, icount)
-        !$omp declare target
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: kk, jj, ii
-        REAL(realk), INTENT(inout) :: arr(kk, jj, ii)
-        INTEGER(intk), INTENT(in) :: istart, istop, jstart, jstop, kstart, &
-            kstop, icount
-        ! Local variables
-        INTEGER(intk) :: i, j, k, idx_b, kkl, jjl
-
-        kkl = kstop - kstart + 1
-        jjl = jstop - jstart + 1
-
-        !$omp do collapse(3) private(i, j, k, idx_b)
-        DO i = istart, istop
-            DO j = jstart, jstop
-                DO k = kstart, kstop
-                    idx_b = 1 + (k-kstart) + (j-jstart)*kkl + &
-                        (i-istart)*jjl*kkl + icount
-                    arr(k, j, i) = recvbuf(idx_b)
-                END DO
-            END DO
-        END DO
-        !$omp end do
-
-    END SUBROUTINE buf_to_arr
-
-
-    ! Routine with offloaded kernel to process all selftasks on the device
-    !
-    SUBROUTINE process_selftasks(nstasks, stasks)
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: nstasks
-        TYPE(selftask_t), INTENT(in) :: stasks(nstasks)
+        INTEGER(intk), INTENT(in) :: slot
 
         ! Local variables
         ! none...
 
         ! Precheck to avoid kernel launch overhead
-        IF (nstasks == 0) THEN
+        IF (variants(slot)%nsendtotal == 0) THEN
+            RETURN
+        END IF
+
+        CALL profile_range_push("process_sendtasks")
+
+        CALL process_sendtasks_impl(variants(slot)%nsendact, &
+            sendact(1, slot), nsendbox, sendbox, variants(slot)%nsendtotal, &
+            f1%arr, f2%arr, f3%arr, f4%arr, f5%arr, f6%arr)
+
+        CALL profile_range_pop()
+    END SUBROUTINE process_sendtasks
+
+
+    SUBROUTINE process_sendtasks_impl(nact, act, nbox, boxes, ntotal, &
+            a1, a2, a3, a4, a5, a6)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: nact
+        TYPE(actbox_t), INTENT(in) :: act(nact)
+        INTEGER(intk), INTENT(in) :: nbox
+        TYPE(xbox_t), INTENT(in) :: boxes(nbox)
+        INTEGER(intk), INTENT(in) :: ntotal
+        REAL(realk), INTENT(in) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
+
+        ! Local variables
+        INTEGER(intk) :: t, idx
+        INTEGER(intk) :: ia, ib, igrid, ip3, kk, jj, ii, area, r, kf, c
+        INTEGER(intk) :: nk, nj, i, j, k
+        INTEGER(int32) :: fm, f
+
+        !$omp target teams distribute parallel do private(ia, ib, igrid, &
+        !$omp&  ip3, kk, jj, ii, area, r, kf, c, nk, nj, i, j, k, fm, f, idx)
+        DO t = 0, ntotal - 1
+            ! The box and the field of this value
+            ia = find_act(nact, act, t)
+            ib = act(ia)%ibox
+            fm = act(ia)%fm
+            area = boxes(ib)%area
+            r = t - act(ia)%off
+            kf = r / area
+            c = r - kf*area
+            f = nth_set_bit(fm, kf)
+
+            ! The cell inside the box, k is the fastest index
+            nk = boxes(ib)%kstop - boxes(ib)%kstart + 1
+            nj = boxes(ib)%jstop - boxes(ib)%jstart + 1
+            k = boxes(ib)%kstart + MOD(c, nk)
+            j = boxes(ib)%jstart + MOD(c / nk, nj)
+            i = boxes(ib)%istart + c / (nk*nj)
+
+            igrid = boxes(ib)%igrid
+            CALL get_ip3(ip3, igrid)
+            CALL get_mgdims(kk, jj, ii, igrid)
+            idx = ip3 + (k-1) + kk*((j-1) + jj*(i-1))
+
+            sendbuf(t + 1) = pick_field(f, idx, a1, a2, a3, a4, a5, a6)
+        END DO
+        !$omp end target teams distribute parallel do
+    END SUBROUTINE process_sendtasks_impl
+
+
+    ! Unpack the receive buffer, the reverse of process_sendtasks
+    SUBROUTINE process_recvtasks(slot)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: slot
+
+        ! Local variables
+        ! none...
+
+        ! Precheck to avoid kernel launch overhead
+        IF (variants(slot)%nrecvtotal == 0) THEN
+            RETURN
+        END IF
+
+        CALL profile_range_push("process_recvtasks")
+
+        CALL process_recvtasks_impl(variants(slot)%nrecvact, &
+            recvact(1, slot), nrecvbox, recvbox, variants(slot)%nrecvtotal, &
+            f1%arr, f2%arr, f3%arr, f4%arr, f5%arr, f6%arr)
+
+        CALL profile_range_pop()
+    END SUBROUTINE process_recvtasks
+
+
+    SUBROUTINE process_recvtasks_impl(nact, act, nbox, boxes, ntotal, &
+            a1, a2, a3, a4, a5, a6)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: nact
+        TYPE(actbox_t), INTENT(in) :: act(nact)
+        INTEGER(intk), INTENT(in) :: nbox
+        TYPE(xbox_t), INTENT(in) :: boxes(nbox)
+        INTEGER(intk), INTENT(in) :: ntotal
+        REAL(realk), INTENT(inout) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
+
+        ! Local variables
+        INTEGER(intk) :: t, idx
+        INTEGER(intk) :: ia, ib, igrid, ip3, kk, jj, ii, area, r, kf, c
+        INTEGER(intk) :: nk, nj, i, j, k
+        INTEGER(int32) :: fm, f
+
+        !$omp target teams distribute parallel do private(ia, ib, igrid, &
+        !$omp&  ip3, kk, jj, ii, area, r, kf, c, nk, nj, i, j, k, fm, f, idx)
+        DO t = 0, ntotal - 1
+            ! The box and the field of this value
+            ia = find_act(nact, act, t)
+            ib = act(ia)%ibox
+            fm = act(ia)%fm
+            area = boxes(ib)%area
+            r = t - act(ia)%off
+            kf = r / area
+            c = r - kf*area
+            f = nth_set_bit(fm, kf)
+
+            ! The cell inside the box, k is the fastest index
+            nk = boxes(ib)%kstop - boxes(ib)%kstart + 1
+            nj = boxes(ib)%jstop - boxes(ib)%jstart + 1
+            k = boxes(ib)%kstart + MOD(c, nk)
+            j = boxes(ib)%jstart + MOD(c / nk, nj)
+            i = boxes(ib)%istart + c / (nk*nj)
+
+            igrid = boxes(ib)%igrid
+            CALL get_ip3(ip3, igrid)
+            CALL get_mgdims(kk, jj, ii, igrid)
+            idx = ip3 + (k-1) + kk*((j-1) + jj*(i-1))
+
+            CALL put_field(f, idx, recvbuf(t + 1), &
+                a1, a2, a3, a4, a5, a6)
+        END DO
+        !$omp end target teams distribute parallel do
+    END SUBROUTINE process_recvtasks_impl
+
+
+    ! Copy data between grids of this rank. One thread per cell of the
+    ! destination boxes of this call, which are one contiguous range.
+    SUBROUTINE process_selftasks(slot, excluded, relax, reqf)
+        ! Subroutine arguments
+        INTEGER(intk), INTENT(in) :: slot
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
+
+        ! Local variables
+        ! none...
+
+        ! Precheck to avoid kernel launch overhead
+        IF (variants(slot)%selflast < variants(slot)%selffirst) THEN
             RETURN
         END IF
 
         CALL profile_range_push("process_selftasks")
 
-        CALL process_selftasks_impl(nstasks, stasks, f1%arr, f2%arr, &
-            f3%arr, f4%arr, f5%arr, f6%arr)
+        CALL process_selftasks_impl(nselfbox, selfbox, cumself, &
+            variants(slot)%selffirst, variants(slot)%selflast, &
+            excluded, relax, reqf, &
+            f1%arr, f2%arr, f3%arr, f4%arr, f5%arr, f6%arr)
 
         CALL profile_range_pop()
     END SUBROUTINE process_selftasks
 
 
-    SUBROUTINE process_selftasks_impl(nstasks, stasks, a1, a2, a3, a4, a5, a6)
+    SUBROUTINE process_selftasks_impl(nbox, boxes, cum, tfirst, tlast, &
+            excluded, relax, reqf, a1, a2, a3, a4, a5, a6)
         ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: nstasks
-        TYPE(selftask_t), INTENT(in) :: stasks(nstasks)
+        INTEGER(intk), INTENT(in) :: nbox
+        TYPE(selfbox_t), INTENT(in) :: boxes(nbox)
+        INTEGER(intk), INTENT(in) :: cum(0:nbox)
+        INTEGER(intk), INTENT(in) :: tfirst, tlast
+        INTEGER(int32), INTENT(in) :: excluded, relax, reqf
         REAL(realk), INTENT(inout) :: a1(*), a2(*), a3(*), a4(*), a5(*), a6(*)
 
         ! Local variables
-        INTEGER(intk) :: itask, fieldid, igrid, igrid_d, ip3, ip3_d, &
-            kk, jj, ii, istart, istop, jstart, jstop, kstart, kstop, &
-            istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d
+        INTEGER(intk) :: t, isrc, idst
+        INTEGER(intk) :: ib, c, i, j, k
+        INTEGER(int32) :: fm, f
+        REAL(realk) :: val
 
-        !$omp target teams distribute private(itask, fieldid, igrid, igrid_d, &
-        !$omp&  istart, istop, jstart, jstop, kstart, kstop, &
-        !$omp&  istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d, &
-        !$omp&  ip3, ip3_d, kk, jj, ii)
-        DO itask = 1, nstasks
+        !$omp target teams distribute parallel do private(ib, c, i, j, k, &
+        !$omp&  fm, f, isrc, idst, val)
+        DO t = tfirst, tlast
+            ib = find_box(nbox, cum, t)
 
-            ! Set variables from selftasks workpackage
-            fieldid  = stasks(itask)%fieldid
-            igrid    = stasks(itask)%igrid
-            igrid_d  = stasks(itask)%igrid_d
-            istart   = stasks(itask)%istart
-            istop    = stasks(itask)%istop
-            jstart   = stasks(itask)%jstart
-            jstop    = stasks(itask)%jstop
-            kstart   = stasks(itask)%kstart
-            kstop    = stasks(itask)%kstop
-            istart_d = stasks(itask)%istart_d
-            istop_d  = stasks(itask)%istop_d
-            jstart_d = stasks(itask)%jstart_d
-            jstop_d  = stasks(itask)%jstop_d
-            kstart_d = stasks(itask)%kstart_d
-            kstop_d  = stasks(itask)%kstop_d
+            fm = box_fields(boxes(ib)%mask, excluded, relax, reqf)
+            IF (fm /= 0) THEN
+                ! The cell inside the destination box, k is the fastest index
+                c = t - cum(ib-1) - 1
+                k = boxes(ib)%kstart_d + MOD(c, boxes(ib)%nk)
+                j = boxes(ib)%jstart_d + MOD(c / boxes(ib)%nk, boxes(ib)%nj)
+                i = boxes(ib)%istart_d + c / (boxes(ib)%nk*boxes(ib)%nj)
 
-            ! The following replaces "read_single_buffer"
-            CALL get_ip3(ip3, igrid)
-            CALL get_ip3(ip3_d, igrid_d)
-            CALL get_mgdims(kk, jj, ii, igrid)
+                idst = boxes(ib)%ip3_d + (k-1) &
+                    + boxes(ib)%kk_d*((j-1) + boxes(ib)%jj_d*(i-1))
+                isrc = boxes(ib)%ip3 + (k + boxes(ib)%koff - 1) &
+                    + boxes(ib)%kk*((j + boxes(ib)%joff - 1) &
+                    + boxes(ib)%jj*(i + boxes(ib)%ioff - 1))
 
-            !$omp parallel
-            SELECT CASE (fieldid)
-            CASE (1)
-                CALL arr_to_arr(kk, jj, ii, a1(ip3_d), a1(ip3), &
-                    istart, istop, jstart, jstop, kstart, kstop, &
-                    istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-            CASE (2)
-                CALL arr_to_arr(kk, jj, ii, a2(ip3_d), a2(ip3), &
-                    istart, istop, jstart, jstop, kstart, kstop, &
-                    istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-            CASE (3)
-                CALL arr_to_arr(kk, jj, ii, a3(ip3_d), a3(ip3), &
-                    istart, istop, jstart, jstop, kstart, kstop, &
-                    istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-            CASE (4)
-                CALL arr_to_arr(kk, jj, ii, a4(ip3_d), a4(ip3), &
-                    istart, istop, jstart, jstop, kstart, kstop, &
-                    istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-            CASE (5)
-                CALL arr_to_arr(kk, jj, ii, a5(ip3_d), a5(ip3), &
-                    istart, istop, jstart, jstop, kstart, kstop, &
-                    istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-            CASE (6)
-                CALL arr_to_arr(kk, jj, ii, a6(ip3_d), a6(ip3), &
-                    istart, istop, jstart, jstop, kstart, kstop, &
-                    istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-            CASE DEFAULT
-                CALL errr_kernel(__FILE__, __LINE__)
-            END SELECT
-            !$omp end parallel
-        END DO
-        !$omp end target teams distribute
-    END SUBROUTINE process_selftasks_impl
-
-
-    SUBROUTINE arr_to_arr(kk, jj, ii, dst_rarr, src_rarr, &
-            istart, istop, jstart, jstop, kstart, kstop, &
-            istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d)
-        !$omp declare target
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: kk, jj, ii
-        REAL(realk), INTENT(inout) :: dst_rarr(kk, jj, ii)
-        REAL(realk), INTENT(in) :: src_rarr(kk, jj, ii)
-        INTEGER(intk), INTENT(in) :: istart, istop, jstart, jstop, kstart, &
-             kstop, istart_d, istop_d, jstart_d, jstop_d, kstart_d, kstop_d
-        ! Local variables
-        INTEGER(intk) :: koff, joff, ioff, i, j, k
-
-        koff = kstart - kstart_d
-        joff = jstart - jstart_d
-        ioff = istart - istart_d
-
-        !$omp do collapse(3) private(i, j, k)
-        DO i = istart_d, istop_d
-            DO j = jstart_d, jstop_d
-                DO k = kstart_d, kstop_d
-                    dst_rarr(k, j, i) = &
-                        src_rarr(k + koff, j + joff, i + ioff)
+                DO f = 1, 6
+                    IF (BTEST(fm, f-1)) THEN
+                        val = pick_field(f, isrc, a1, a2, a3, a4, a5, a6)
+                        CALL put_field(f, idst, val, a1, a2, a3, a4, a5, a6)
+                    END IF
                 END DO
-            END DO
+            END IF
         END DO
-        !$omp end do
-
-    END SUBROUTINE arr_to_arr
-
-
-    ! Now the routines which which launch non-blocking MPI calls
-
-    ! Perform a single MPI Recv
-    !
-    SUBROUTINE post_recv(iprocnbr, messagelength, recvcounter)
-        ! Subroutine arguments
-        INTEGER(int32), INTENT(in) :: iprocnbr
-        INTEGER(int32), INTENT(inout) :: messagelength
-        INTEGER(int32), INTENT(inout) :: recvcounter
-
-        nrecv = nrecv + 1
-        recvlist(nrecv) = iprocnbr
-
-        IF (recvcounter + messagelength > SIZE(recvbuf)) THEN
-            CALL errr(__FILE__, __LINE__)
-        END IF
-
-        !$omp target data use_device_addr(recvbuf)
-        CALL MPI_Irecv(recvbuf(recvcounter+1), messagelength, &
-            mglet_mpi_real, iprocnbr, 1, MPI_COMM_WORLD, recvreqs(nrecv))
-        !$omp end target data
-
-        recvcounter = recvcounter + messagelength
-        messagelength = 0
-    END SUBROUTINE post_recv
+        !$omp end target teams distribute parallel do
+    END SUBROUTINE process_selftasks_impl
 
 
     ! Perform all non-blocking MPI Send calls based on the mpisendtasks
@@ -1674,7 +1374,7 @@ CONTAINS
 
         ! Subroutine arguments
         INTEGER(intk), INTENT(in) :: nmpistasks
-        TYPE(mpitask_t), INTENT(in) :: mpistasks(nmpistasks+1)
+        TYPE(mpitask_t), INTENT(in) :: mpistasks(nmpistasks)
 
         ! Local variables
         INTEGER(int32) :: itask, iprocnbr, messagelength, sendcounter
@@ -1697,34 +1397,24 @@ CONTAINS
 
         nsend = nmpistasks
 
-        ! Safety check based on final dummy entry
-        IF (nmpistasks < maxmpisendtasks) THEN
-            IF (mpistasks(nmpistasks+1)%iprocnbr /= -1 .OR. &
-                    mpistasks(nmpistasks+1)%messagelength /= -1 .OR. &
-                    mpistasks(nmpistasks+1)%counter /= -1) THEN
-                WRITE(*, *) "Did not encounter the expected dummy task."
-                CALL errr(__FILE__, __LINE__)
-            END IF
-        END IF
-
         CALL profile_range_pop()
     END SUBROUTINE process_mpisend
 
 
-    ! Perform all non-blocking MPI Send calls based on the mpisendtasks
+    ! Perform all non-blocking MPI Recv calls based on the mpirecvtasks
     !
     SUBROUTINE process_mpirecv(nmpirtasks, mpirtasks)
 
         ! Subroutine arguments
         INTEGER(intk), INTENT(in) :: nmpirtasks
-        TYPE(mpitask_t), INTENT(in) :: mpirtasks(nmpirtasks+1)
+        TYPE(mpitask_t), INTENT(in) :: mpirtasks(nmpirtasks)
 
         ! Local variables
         INTEGER(int32) :: itask, iprocnbr, messagelength, recvcounter
 
         CALL profile_range_push("process_mpirecv")
 
-        ! Iterate over task and post all non-blocking MPI send calls
+        ! Iterate over task and post all non-blocking MPI recv calls
         DO itask = 1, nmpirtasks
 
             iprocnbr      = INT(mpirtasks(itask)%iprocnbr, int32)
@@ -1732,7 +1422,7 @@ CONTAINS
             recvcounter   = INT(mpirtasks(itask)%counter, int32)
 
             !$omp target data use_device_addr(recvbuf)
-            CALL MPI_Irecv(recvbuf(recvcounter+1), messagelength, &
+            CALL MPI_Irecv(recvbuf(recvcounter + 1), messagelength, &
                 mglet_mpi_real, iprocnbr, 1, MPI_COMM_WORLD, recvreqs(itask))
             !$omp end target data
 
@@ -1740,147 +1430,7 @@ CONTAINS
 
         nrecv = nmpirtasks
 
-        ! Safety check based on final dummy entry
-        IF (nmpirtasks < maxmpirecvtasks) THEN
-            IF (mpirtasks(nmpirtasks+1)%iprocnbr /= -1 .OR. &
-                    mpirtasks(nmpirtasks+1)%messagelength /= -1 .OR. &
-                    mpirtasks(nmpirtasks+1)%counter /= -1) THEN
-                WRITE(*, *) "Did not encounter the expected dummy task."
-                CALL errr(__FILE__, __LINE__)
-            END IF
-        END IF
-
         CALL profile_range_pop()
     END SUBROUTINE process_mpirecv
-
-
-    ! Perform all non-blocking MPI Recv calls
-    !
-    SUBROUTINE prepare_mpirecvtasks(mpirtasks, nmpirtasks, &
-            minconlvl, maxconlvl, nplane, vertices, &
-            normal, fwd, flag, nvars)
-
-        ! Subroutine arguments
-        TYPE(mpitask_t), INTENT(inout) :: mpirtasks(maxmpirecvtasks)
-        INTEGER(intk), INTENT(out) :: nmpirtasks
-        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
-        LOGICAL, INTENT(in) :: vertices, normal
-        INTEGER(intk), INTENT(in) :: fwd
-        CHARACTER(len=1), INTENT(in) :: flag
-        INTEGER(intk), INTENT(in) :: nvars
-
-
-        ! Local variables
-        INTEGER(intk) :: i, iprocnbr, igrid, iface, facearea, impirtask
-        LOGICAL :: exchange, geometry
-        INTEGER(int32) :: recvcounter, messagelength
-
-        geometry = .FALSE.
-
-        ! Post all receive calls
-        recvcounter = 0
-        messagelength = 0
-        nrecv = 0
-        recvidxlist = 0
-        impirtask = 0
-
-        DO i = 1, SIZE(recvconns, 2)
-            exchange = decide(i, recvconns, geometry, vertices, fwd, &
-                minconlvl, maxconlvl)
-            iprocnbr = recvconns(2, i)
-
-            ! Communication with self is handled specially in
-            ! send_all - nothing to do here
-            IF (iprocnbr == myid) THEN
-                CYCLE
-            END IF
-
-            IF (exchange) THEN
-                igrid = recvconns(3, i)
-                iface = recvconns(5, i)
-
-                facearea = face_area(igrid, iface, nplane, flag)
-                recvidxlist(1, i) = iprocnbr
-                recvidxlist(2, i) = nvars*facearea
-                recvidxlist(3, i) = recvcounter + messagelength
-                messagelength = messagelength + nvars*facearea
-            END IF
-
-            IF (messagelength > 0) THEN
-                IF (i == SIZE(recvconns, 2)) THEN
-                    CALL add_mpi_task(mpirtasks, impirtask, &
-                        iprocnbr, messagelength, recvcounter, "recv")
-                ELSE IF (recvconns(2, i + 1) /= iprocnbr) THEN
-                    CALL add_mpi_task(mpirtasks, impirtask, &
-                        iprocnbr, messagelength, recvcounter, "recv")
-                END IF
-            END IF
-        END DO
-
-        ! Set the output task counters
-        nmpirtasks = impirtask
-
-        ! Add a harmful dummy task at (ntasks+1) for checking
-        mpirtasks(nmpirtasks+1) = mpitask_t(-1, -1, -1)
-
-    END SUBROUTINE prepare_mpirecvtasks
-
-
-    ! Perform all non-blocking MPI Recv calls
-    !
-    SUBROUTINE recv_mpi_all(minconlvl, maxconlvl, nplane, vertices,  &
-            normal, fwd, flag, nvars)
-
-        ! Subroutine arguments
-        INTEGER(intk), INTENT(in) :: minconlvl, maxconlvl, nplane
-        LOGICAL, INTENT(in) :: vertices, normal
-        INTEGER(intk), INTENT(in) :: fwd
-        CHARACTER(len=1), INTENT(in) :: flag
-        INTEGER(intk), INTENT(in) :: nvars
-
-        ! Local variables
-        INTEGER(intk) :: i, iprocnbr, igrid, iface, facearea
-        LOGICAL :: exchange, geometry
-        INTEGER(int32) :: recvcounter, messagelength
-
-        geometry = .FALSE.
-
-        ! Post all receive calls
-        recvcounter = 0
-        messagelength = 0
-        nrecv = 0
-        recvidxlist = 0
-
-        DO i = 1, SIZE(recvconns, 2)
-            exchange = decide(i, recvconns, geometry, vertices, fwd, &
-                minconlvl, maxconlvl)
-            iprocnbr = recvconns(2, i)
-
-            ! Communication with self is handled specially in
-            ! send_all - nothing to do here
-            IF (iprocnbr == myid) THEN
-                CYCLE
-            END IF
-
-            IF (exchange) THEN
-                igrid = recvconns(3, i)
-                iface = recvconns(5, i)
-
-                facearea = face_area(igrid, iface, nplane, flag)
-                recvidxlist(1, i) = iprocnbr
-                recvidxlist(2, i) = nvars*facearea
-                recvidxlist(3, i) = recvcounter + messagelength
-                messagelength = messagelength + nvars*facearea
-            END IF
-
-            IF (messagelength > 0) THEN
-                IF (i == SIZE(recvconns, 2)) THEN
-                    CALL post_recv(iprocnbr, messagelength, recvcounter)
-                ELSE IF (recvconns(2, i + 1) /= iprocnbr) THEN
-                    CALL post_recv(iprocnbr, messagelength, recvcounter)
-                END IF
-            END IF
-        END DO
-    END SUBROUTINE recv_mpi_all
 
 END MODULE conn_gpu_mod
