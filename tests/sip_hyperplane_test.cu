@@ -118,7 +118,8 @@ int run_case(mgletint cube_size = 0, bool benchmark = false) {
                 <<<active_grids, threads, config.shared_bytes>>>(
                 d_res.ptr, d_rhs.ptr, d_lw.ptr, d_ls.ptr, d_lb.ptr, d_lpr.ptr,
                 d_mip.ptr, d_indices.ptr, active_grids, d_selected.ptr,
-                d_grids.ptr, d_offsets.ptr, config.mapping_grid);
+                d_grids.ptr, d_offsets.ptr, config.mapping_grid,
+                config.shared_bytes);
         });
         GPU_CHECK(gpuGetLastError());
     };
@@ -128,7 +129,8 @@ int run_case(mgletint cube_size = 0, bool benchmark = false) {
                 <<<active_grids, threads, config.shared_bytes>>>(
                 d_dp.ptr, d_res.ptr, d_lw.ptr, d_ls.ptr, d_lb.ptr,
                 d_mip.ptr, d_indices.ptr, active_grids, d_selected.ptr,
-                d_grids.ptr, d_offsets.ptr, config.mapping_grid);
+                d_grids.ptr, d_offsets.ptr, config.mapping_grid,
+                config.shared_bytes);
         });
         GPU_CHECK(gpuGetLastError());
     };

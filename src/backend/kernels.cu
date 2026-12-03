@@ -4,18 +4,11 @@
 #include "gpu_check.h"
 #include "gpu_include.h"
 #include "mapped_arr_view.h"
+#include "runtime_wrapper.h"
 
 namespace mglet::gpu {
 
 namespace {
-
-// Only interior residuals need updating. Halos stay in global memory.
-// CUDA's portable shared-memory limit is 48 KiB.
-#if defined(_MGLET_HIP_)
-constexpr mgletint sip_res_capacity = 64 * 1024 / sizeof(mgletreal);
-#else
-constexpr mgletint sip_res_capacity = 48 * 1024 / sizeof(mgletreal);
-#endif
 
 struct sip_launch_config {
     std::size_t shared_bytes = 0;
@@ -28,6 +21,7 @@ sip_launch_config sip_config(
     std::size_t count, const mgletint* grids, const gridinfo_t* info)
 {
     sip_launch_config config;
+    const auto max_shared_bytes = max_lds_size_per_block();
     std::size_t largest = 0;
     for (std::size_t g = 0; g < count; ++g) {
         if (grids[g] == 0) continue;
@@ -41,7 +35,8 @@ sip_launch_config sip_config(
         else if (config.cube_size != cube) config.cube_size = 0;
         if (grid.ii <= 4 || grid.jj <= 4 || grid.kk <= 4) continue;
         const auto size = std::size_t(grid.ii - 4) * (grid.jj - 4) * (grid.kk - 4);
-        if (size <= sip_res_capacity && size > largest) largest = size;
+        if (size <= max_shared_bytes / sizeof(mgletreal) && size > largest)
+            largest = size;
     }
     config.shared_bytes = largest * sizeof(mgletreal);
     return config;
@@ -200,7 +195,8 @@ __global__ void sipiter1_hyperplane_level_kernel(
     const mgletint* __restrict__ mygridsonlvl,
     const gridinfo_t* __restrict__ gridinfo,
     const mgletint* __restrict__ ip3d,
-    mgletint mapping_grid)
+    mgletint mapping_grid,
+    std::size_t shared_bytes)
 {
     if (blockIdx.x >= nmygridsonlvl) return;
     const auto grid_id = mygridsonlvl[blockIdx.x];
@@ -214,7 +210,8 @@ __global__ void sipiter1_hyperplane_level_kernel(
     // Equal-sized grids have identical traversal tables.
     const auto map_ip3 = CubeSize ? ip3d[mapping_grid] - 1 : ip3;
     extern __shared__ mgletreal cached_res[];
-    if ((kk - 4) * (jj - 4) * (ii - 4) <= sip_res_capacity)
+    const auto interior_size = std::size_t(kk - 4) * (jj - 4) * (ii - 4);
+    if (interior_size <= shared_bytes / sizeof(mgletreal))
         sipiter1_grid<true>(res, rhs, lw, ls, lb, lpr, mip, idxsip,
                             cached_res, kk, jj, ii, ip3, map_ip3);
     else
@@ -235,7 +232,8 @@ __global__ void sipiter2_hyperplane_level_kernel(
     const mgletint* __restrict__ mygridsonlvl,
     const gridinfo_t* __restrict__ gridinfo,
     const mgletint* __restrict__ ip3d,
-    mgletint mapping_grid)
+    mgletint mapping_grid,
+    std::size_t shared_bytes)
 {
     if (blockIdx.x >= nmygridsonlvl) return;
     const auto grid_id = mygridsonlvl[blockIdx.x];
@@ -248,7 +246,8 @@ __global__ void sipiter2_hyperplane_level_kernel(
     const auto ip3 = ip3d[igrid] - 1;
     const auto map_ip3 = CubeSize ? ip3d[mapping_grid] - 1 : ip3;
     extern __shared__ mgletreal cached_res[];
-    if ((kk - 4) * (jj - 4) * (ii - 4) <= sip_res_capacity)
+    const auto interior_size = std::size_t(kk - 4) * (jj - 4) * (ii - 4);
+    if (interior_size <= shared_bytes / sizeof(mgletreal))
         sipiter2_grid<true>(phi, res, ue, un, ut, mip, idxsip,
                             cached_res, kk, jj, ii, ip3, map_ip3);
     else
@@ -291,7 +290,8 @@ void sipiter1_hyperplane_level(
             mygridsonlvl.device_ptr(),
             gridinfo.device_ptr(),
             ip3d.device_ptr(),
-            config.mapping_grid);
+            config.mapping_grid,
+            config.shared_bytes);
     });
 
     GPU_CHECK(gpuGetLastError());
@@ -331,7 +331,8 @@ void sipiter2_hyperplane_level(
             mygridsonlvl.device_ptr(),
             gridinfo.device_ptr(),
             ip3d.device_ptr(),
-            config.mapping_grid);
+            config.mapping_grid,
+            config.shared_bytes);
     });
 
     GPU_CHECK(gpuGetLastError());
