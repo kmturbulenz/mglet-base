@@ -649,20 +649,59 @@ CONTAINS
 
         CALL profile_range_push("maxabscal")
 
-        CALL maxabscal_impl(phi_f%arr, maxabsgrid)
+        ! TESTING A DOUBLE REDUCTION
+
+        DO ilvl = minlevel, maxlevel
+            ! Computation of maxabslvl
+            CALL maxabscal_level_impl(phi_f%arr, maxabslvl, ilvl)
+            maxabslevel(ilvl) = MAX(maxabslevel(ilvl), maxabslvl)
+        END DO
+
+        ! CALL maxabscal_impl(phi_f%arr, maxabsgrid)
 
         CALL profile_range_pop()
 
-        DO imygrid = 1, nmygrids
-            igrid = mygrids(imygrid)
-            ilevel = level(igrid)
-            maxabs = MAX(ABS(maxabsgrid(imygrid)*(2.0**(maxlevel-ilevel))), &
-                maxabs)
-            maxabslevel(ilevel) = MAX(maxabslevel(ilevel), maxabsgrid(imygrid))
-        END DO
+        ! DO imygrid = 1, nmygrids
+        !     igrid = mygrids(imygrid)
+        !     ilevel = level(igrid)
+        !     maxabs = MAX(ABS(maxabsgrid(imygrid)*(2.0**(maxlevel-ilevel))), &
+        !         maxabs)
+        !     maxabslevel(ilevel) = MAX(maxabslevel(ilevel), maxabsgrid(imygrid))
+        ! END DO
 
         DEALLOCATE(maxabsgrid)
     END SUBROUTINE maxabscal
+
+
+    SUBROUTINE maxabscal_level_impl(phi, maxabslvl, ilvl)
+        ! Subroutine arguments
+        REAL(realk), INTENT(in) :: phi(*)
+        REAL(realk), INTENT(inout) :: maxabslvl
+        INTEGER(intk), INTENT(in) :: ilvl
+
+        ! Local variables
+        INTEGER(intk) :: imygrid, igrid, ip3
+        INTEGER(intk) :: kk, jj, ii
+        REAL(realk) :: maxagrid
+
+        !$omp target teams distribute private(igrid, maxagrid, kk, jj, ii, ip3) &
+        !$omp& reduction(max:maxabslvl) map(from: maxabslvl)
+        DO i = 1, nmygridslvl(ilvl)
+            igrid = mygridslvl(i, ilvl)
+
+            maxagrid = -HUGE(1.0_realk)
+            CALL get_mgdims(kk, jj, ii, igrid)
+            CALL get_ip3(ip3, igrid)
+
+            !$omp parallel
+            CALL maxabscal_grid(kk, jj, ii, maxagrid, phi(ip3))
+            !$omp end parallel
+
+            maxabslvl = MAX(maxabslvl, maxagrid)
+        END DO
+        !$omp end target teams distribute
+
+    END SUBROUTINE maxabscal_level_impl
 
 
     SUBROUTINE maxabscal_impl(phi, maxagrid)
