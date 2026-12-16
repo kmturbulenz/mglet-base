@@ -10,10 +10,6 @@ add_library(scalar STATIC
     timeintegrate_scalar_mod.F90
 )
 
-target_include_directories(scalar
-    PRIVATE ${PROJECT_SOURCE_DIR}/src/core
-)
-
 target_link_libraries(scalar
     PRIVATE core
     PRIVATE ib

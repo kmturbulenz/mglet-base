@@ -22,10 +22,6 @@ add_library(flow STATIC
     wernerwengle_mod.F90
 )
 
-target_include_directories(flow
-    PRIVATE ${PROJECT_SOURCE_DIR}/src/core
-)
-
 target_link_libraries(flow
     PRIVATE core
     PRIVATE ib
