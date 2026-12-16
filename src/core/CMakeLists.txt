@@ -56,14 +56,9 @@ add_library(core STATIC
     write_grids_mod.F90
 )
 
-target_include_directories(core
-    PRIVATE ${MPI_Fortran_INCLUDE_PATH}
-    PRIVATE ${HDF5_Fortran_INCLUDE_DIRS}
-)
-
 target_link_libraries(core
-    PRIVATE ${MPI_Fortran_LIBRARIES}
-    PRIVATE ${HDF5_Fortran_LIBRARIES}
+    PRIVATE MPI::MPI_Fortran
+    PRIVATE HDF5::HDF5
     PRIVATE ZLIB::ZLIB
     PRIVATE $<$<BOOL:${MGLET_OFFLOAD}>:mglet_openmp>
     PRIVATE $<$<STREQUAL:${MGLET_PROFILE_ANNOTATIONS},roctx>:rocprofiler-sdk-roctx::rocprofiler-sdk-roctx>
