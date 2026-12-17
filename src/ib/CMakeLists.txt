@@ -58,14 +58,10 @@ add_library(ib STATIC
     topol_mod.F90
 )
 
-target_include_directories(ib
-    PRIVATE ${MPI_Fortran_INCLUDE_PATH}
-    PRIVATE ${HDF5_Fortran_INCLUDE_DIRS}
-)
-
 target_link_libraries(ib
     PRIVATE core
-    PRIVATE ${MPI_Fortran_LIBRARIES}
+    PRIVATE HDF5::HDF5
+    PRIVATE MPI::MPI_Fortran
     PRIVATE $<$<BOOL:${MGLET_OFFLOAD}>:mglet_openmp>
 )
 

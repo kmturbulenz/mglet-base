@@ -12,17 +12,14 @@ add_library(mgletlib STATIC
 set_source_files_properties(timeloop_mod.F90 PROPERTIES COMPILE_FLAGS
     $<$<STREQUAL:"${CMAKE_Fortran_COMPILER_ID}","GNU">:-fall-intrinsics>
 )
-target_include_directories(mgletlib
-    PRIVATE ${MPI_Fortran_INCLUDE_PATH}
-    PRIVATE ${HDF5_Fortran_INCLUDE_DIRS}
-)
 target_link_libraries(mgletlib
     PUBLIC core
     PUBLIC flow
     PUBLIC ib
     PUBLIC plugins
     PUBLIC scalar
-    PRIVATE ${MPI_Fortran_LIBRARIES}
+    PRIVATE HDF5::HDF5
+    PRIVATE MPI::MPI_Fortran
     PRIVATE $<$<BOOL:${MGLET_OFFLOAD}>:mglet_openmp>
 )
 
@@ -30,14 +27,10 @@ target_link_libraries(mgletlib
 add_executable(mglet
     mglet.F90
 )
-target_include_directories(mglet
-    PRIVATE ${MPI_Fortran_INCLUDE_PATH}
-    PRIVATE ${HDF5_Fortran_INCLUDE_DIRS}
-)
 target_link_libraries(mglet
     PUBLIC mgletlib
-    PRIVATE ${HDF5_Fortran_LIBRARIES}
-    PRIVATE ${MPI_Fortran_LIBRARIES}
+    PRIVATE HDF5::HDF5
+    PRIVATE MPI::MPI_Fortran
     PRIVATE $<$<BOOL:${MGLET_OFFLOAD}>:mglet_openmp>
 )
 
